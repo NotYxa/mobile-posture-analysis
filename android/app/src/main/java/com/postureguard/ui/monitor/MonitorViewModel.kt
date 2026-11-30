@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.postureguard.account.AccountRepository
 import com.postureguard.alert.AlertManager
 import com.postureguard.calibration.CalibrationRepository
 import com.postureguard.camera.FrameAnalyzer
@@ -22,10 +23,20 @@ import com.postureguard.posture.FeatureExtractor
 import com.postureguard.posture.Prediction
 import com.postureguard.posture.SessionStats
 import com.postureguard.posture.SessionSummary
+import com.postureguard.remote.ClassifierMode
+import com.postureguard.remote.CloudBatcher
+import com.postureguard.remote.HttpPredictTransport
+import com.postureguard.remote.LatencyRecord
+import com.postureguard.remote.LatencyStats
+import com.postureguard.remote.LatencySummary
+import com.postureguard.remote.PredictResponse
+import com.postureguard.remote.PredictTransport
 import com.postureguard.session.BatteryReader
 import com.postureguard.session.FrameRecord
 import com.postureguard.session.GuidedScenario
 import com.postureguard.session.SessionRecorder
+import com.postureguard.settings.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,6 +46,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -79,6 +92,14 @@ data class MonitorUiState(
     val lastSessionMessage: String? = null,
     /** Tracked time, good share and alerts since monitoring started (monitor screen tiles). */
     val session: SessionSummary = SessionSummary(),
+    /** Step 8: where the model runs (Settings). */
+    val classifierMode: ClassifierMode = ClassifierMode.ON_DEVICE,
+    /** Step 8: live latency of the current mode, last 100 answers (Developer panel). */
+    val latency: LatencySummary? = null,
+    /** Cloud mode: why the last request failed; null while the cloud answers. */
+    val cloudProblem: String? = null,
+    /** Cloud mode: samples dropped because the server was too slow or unreachable. */
+    val cloudDroppedSamples: Long = 0,
 ) {
     val alertAfterMs: Long get() = if (testMode) MonitorViewModel.TEST_ALERT_MS else MonitorViewModel.ALERT_MS
 }
@@ -128,6 +149,17 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         data object Reset : Input
         data class StartRecording(val guided: Boolean) : Input
         data object StopRecording : Input
+        /** Someone else signed in (or the user signed out): their posture starts from zero. */
+        data object NewUser : Input
+        data class NewMode(val mode: ClassifierMode, val serverUrl: String) : Input
+        /** Step 8: a cloud request finished. [response] = null when it failed ([error] says why). */
+        class CloudAnswer(
+            val batch: CloudBatcher.Batch,
+            val response: PredictResponse?,
+            val roundTripMs: Double,
+            val waitMs: Long,
+            val error: String?,
+        ) : Input
     }
 
     private val inputs = Channel<Input>(Channel.UNLIMITED)
@@ -154,6 +186,15 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private var lastLogMs = 0L
     private val sessionStats = SessionStats()
 
+    // Step 8: on-device / cloud classification and latency, only touched by the processing coroutine
+    private val settingsRepository = SettingsRepository(application)
+    private var cloudMode = false
+    private var serverUrl = ""
+    private var transport: PredictTransport? = null
+    private val batcher = CloudBatcher()
+    private val latencyStats = LatencyStats()
+    private var lastFrameMs = 0L
+
     // Step 6 recording, only touched by the processing coroutine
     private val batteryReader = BatteryReader(application)
     private var recorder: SessionRecorder? = null
@@ -164,6 +205,16 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch { repository.calibration.collect { inputs.trySend(Input.NewCalibration(it?.calibration)) } }
+        viewModelScope.launch {
+            settingsRepository.settings.map { it.classifierMode to it.serverUrl }.distinctUntilChanged()
+                .collect { (mode, url) -> inputs.trySend(Input.NewMode(mode, url)) }
+        }
+        // Account switch in the Friends screen (it lies over the monitor, which keeps running): without this, the
+        // bad-posture timer, smoothing and session tiles of the previous user would carry over to the next one.
+        viewModelScope.launch {
+            AccountRepository(application).account.map { it?.uid }.distinctUntilChanged().drop(1)
+                .collect { inputs.trySend(Input.NewUser) }
+        }
 
         viewModelScope.launch(Dispatchers.Default) {
             val classifier = try {
@@ -180,16 +231,33 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                 for (input in inputs) {
                     when (input) {
                         is Input.Frame -> process(pipeline, input.frame)
-                        is Input.NewCalibration -> pipeline.setCalibration(input.calibration)
-                        is Input.NewConfig -> pipeline.setConfig(input.config)
+                        is Input.NewCalibration -> {
+                            pipeline.setCalibration(input.calibration)
+                            batcher.reset() // answers for samples of the old calibration are worthless
+                        }
+                        is Input.NewConfig -> {
+                            pipeline.setConfig(input.config)
+                            batcher.reset()
+                        }
                         Input.Reset -> {
                             stopRecording("Recording stopped.")
                             pipeline.reset()
+                            batcher.reset()
                             sessionStats.reset()
                             _state.update { it.copy(session = sessionStats.current) }
                         }
                         is Input.StartRecording -> startRecording(pipeline, input.guided)
                         Input.StopRecording -> stopRecording("Recording stopped.")
+                        is Input.NewMode -> applyMode(pipeline, input.mode, input.serverUrl)
+                        Input.NewUser -> {
+                            Log.i(TAG, "Account changed: monitoring starts from zero")
+                            pipeline.reset()
+                            batcher.reset()
+                            sessionStats.reset()
+                            alertManager.dismiss()
+                            _state.update { it.copy(session = sessionStats.current) }
+                        }
+                        is Input.CloudAnswer -> onCloudAnswer(pipeline, input)
                     }
                 }
             } finally {
@@ -228,6 +296,16 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun process(pipeline: PosturePipeline, frame: PoseFrame) {
         val result = pipeline.onFrame(frame.timestampMs, frame.landmarks)
+        lastFrameMs = frame.timestampMs
+
+        // Step 8: cloud mode -> queue the sample, send a batch when due; on-device -> log the model time
+        result?.sampleToSend?.let { batcher.add(it, frame.timestampMs) }
+        sendBatchIfReady(frame.timestampMs)
+        if (!cloudMode) {
+            result?.classifyMs?.let { ms ->
+                onLatency(LatencyRecord(sessionTime(frame.timestampMs), LatencyRecord.ON_DEVICE, 1, 0.0, ms, null, 0, 0, true))
+            }
+        }
 
         addTime(frameTimes, frame.timestampMs, keep = 30)
         if (result?.prediction != null) addTime(classificationTimes, frame.timestampMs, keep = 10)
@@ -264,6 +342,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                 classificationsPerSecond = rate(classificationTimes),
                 classifyMs = classifyMsAvg,
                 session = sessionStats.current,
+                latency = latencyStats.summary(),
             )
         }
         logOncePerSecond(frame.timestampMs)
@@ -279,7 +358,10 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(lastSessionMessage = "Calibrate first.") }
             return
         }
-        if (guided) pipeline.reset() // the test starts with empty smoothing and timers
+        if (guided) { // the test starts with empty smoothing and timers
+            pipeline.reset()
+            batcher.reset()
+        }
 
         val app = getApplication<Application>()
         val baseDir = app.getExternalFilesDir("sessions") ?: File(app.filesDir, "sessions")
@@ -293,6 +375,11 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             put("pose_confidence", PoseDetector.MONITORING_CONFIDENCE.toString())
             put("smoothing", "20 predictions, bad if >= 14")
             put("inference_interval_ms", "200")
+            put("classifier_mode", _state.value.classifierMode.name)
+            if (cloudMode) {
+                put("server_url", serverUrl)
+                put("cloud_batch", "${batcher.batchSize} samples or ${batcher.maxWaitMs} ms")
+            }
             put("sign_after_ms", "3000")
             put("alert_after_ms", _state.value.alertAfterMs.toString())
             scenarioForSession?.let { sc ->
@@ -395,6 +482,71 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             )
         }
     }
+
+    // --- Step 8: on-device / cloud ---------------------------------------------------------------
+
+    private fun applyMode(pipeline: PosturePipeline, mode: ClassifierMode, url: String) {
+        val cloud = mode != ClassifierMode.ON_DEVICE // EDGE (optional 3-tier) = same client, the PC's address
+        cloudMode = cloud
+        serverUrl = url
+        pipeline.deferClassification = cloud
+        batcher.reset()
+        latencyStats.reset()
+        transport = if (cloud) HttpPredictTransport(url) else null
+        Log.i(TAG, "Classifier mode: $mode" + if (cloud) " ($url)" else "")
+        _state.update { it.copy(classifierMode = mode, latency = null, cloudProblem = null, cloudDroppedSamples = 0) }
+    }
+
+    /** Sends the next batch in the background. The answer comes back through [inputs] as [Input.CloudAnswer]. */
+    private fun sendBatchIfReady(nowMs: Long) {
+        val client = transport ?: return
+        val batch = batcher.takeBatchIfReady(nowMs) ?: return
+        val waitMs = nowMs - batch.oldestSampleMs
+        viewModelScope.launch(Dispatchers.IO) {
+            val start = System.nanoTime()
+            val answer = try {
+                val response = client.predictBatch(batch.samples)
+                Input.CloudAnswer(batch, response, elapsedMs(start), waitMs, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Input.CloudAnswer(batch, null, elapsedMs(start), waitMs, HttpPredictTransport.describeError(e))
+            }
+            inputs.trySend(answer)
+        }
+    }
+
+    private fun onCloudAnswer(pipeline: PosturePipeline, answer: Input.CloudAnswer) {
+        if (!batcher.onAnswer(answer.batch)) return // sent before a recalibration / mode switch: ignore
+        val response = answer.response
+        response?.let { pipeline.addLatePredictions(it.predictions) } // applied on the next frame
+        onLatency(
+            LatencyRecord(
+                tMs = sessionTime(lastFrameMs),
+                mode = LatencyRecord.CLOUD,
+                samples = answer.batch.samples.size,
+                waitMs = answer.waitMs.toDouble(),
+                roundTripMs = answer.roundTripMs,
+                serverMs = response?.serverMs,
+                requestBytes = response?.requestBytes ?: 0,
+                responseBytes = response?.responseBytes ?: 0,
+                ok = response != null,
+                error = answer.error,
+            )
+        )
+        if (answer.error != null) Log.w(TAG, "Cloud request failed: ${answer.error}")
+        _state.update { it.copy(cloudProblem = answer.error, cloudDroppedSamples = batcher.droppedSamples) }
+    }
+
+    /** Live statistics + latency.csv while a session is being recorded. */
+    private fun onLatency(record: LatencyRecord) {
+        latencyStats.add(record)
+        if (sessionStartMs != null) recorder?.writeLatency(record)
+    }
+
+    private fun sessionTime(timestampMs: Long): Long = sessionStartMs?.let { timestampMs - it } ?: 0L
+
+    private fun elapsedMs(startNanos: Long) = (System.nanoTime() - startNanos) / 1_000_000.0
 
     private fun addTime(times: ArrayDeque<Long>, timeMs: Long, keep: Int) {
         times.addLast(timeMs)

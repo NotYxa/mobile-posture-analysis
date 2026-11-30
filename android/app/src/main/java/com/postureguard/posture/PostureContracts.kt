@@ -33,6 +33,8 @@ data class PostureState(
     val confidence: Float,        // of the last raw prediction
     val badSeconds: Float,        // how long the smoothed label has been bad without a break
     val badPostureShown: Boolean, // badSeconds >= 3 s -> red "Bad posture" sign
+    /** A person is detected, but the nose or a shoulder is not clearly in view (then personVisible = false). */
+    val partlyVisible: Boolean = false,
 )
 
 sealed interface PostureEvent {
