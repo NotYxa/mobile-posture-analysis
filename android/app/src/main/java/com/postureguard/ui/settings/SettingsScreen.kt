@@ -101,7 +101,7 @@ fun SettingsScreen(
                         "Fastest and works offline. Recommended."
                     } else {
                         "Sends only 9 numbers per check to the server, never images. " +
-                            "Cloud mode is not connected yet: the phone still judges on-device."
+                            "Needs internet; answers arrive about a second later than on the phone."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

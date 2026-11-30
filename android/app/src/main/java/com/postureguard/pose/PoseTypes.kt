@@ -27,5 +27,17 @@ data class PoseFrame(
         const val NOSE = 0
         const val LEFT_SHOULDER = 11
         const val RIGHT_SHOULDER = 12
+
+        /** MediaPipe visibility (0..1) each key point needs before the frame is judged. */
+        const val MIN_KEY_POINT_VISIBILITY = 0.5f
+
+        /**
+         * True if the nose and BOTH shoulders are really in view. MediaPipe always returns all 33 landmarks once it
+         * finds a person, and guesses the position of the ones outside the image (e.g. only the face is visible).
+         * Judging guessed shoulders mostly gives "good", so such frames must not be classified.
+         */
+        fun keyPointsVisible(landmarks: List<Landmark>, minVisibility: Float = MIN_KEY_POINT_VISIBILITY): Boolean =
+            landmarks.size > RIGHT_SHOULDER &&
+                listOf(NOSE, LEFT_SHOULDER, RIGHT_SHOULDER).all { landmarks[it].visibility >= minVisibility }
     }
 }

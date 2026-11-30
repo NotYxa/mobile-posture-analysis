@@ -18,7 +18,7 @@ Rules for coding agents in the Android project: [`android/AGENTS.md`](../android
 | 4 | Calibration | ✅ done | 2026-11-22 |
 | 5 | Monitoring screen + alerts | ✅ done | 2026-11-22 |
 | 6 | Real test (accuracy, battery, heat) | ✅ done | 2026-11-22 |
-| 8 | Cloud mode (2-tier) | | |
+| 8 | Cloud mode (2-tier) | ✅ code done, phone check pending | 2026-11-30 |
 | 9 | Evaluation: on-device vs cloud | | |
 | 10 | Optional: 3-tier upgrade (PC as edge) | | |
 
@@ -388,6 +388,40 @@ Eye Comfort Shield on):
 The drain is for the whole phone with the screen on at low brightness (a brighter screen would drain faster); it does not separate the app from the screen (that would need
 a baseline run with only the screen on).
 
+### Step 8: Cloud mode (2026-11-30)
+
+**Goal:** the good/bad decision can also run on the cloud server (`/predict/batch`), switchable in Settings, with
+the latency logged the same way in both modes for the Step 9 comparison.
+
+**Design: the pipeline never waits for the network.** All frames go through one queue, processed in order. Waiting
+there for a 100–300 ms answer (or a 5 s timeout offline) would make the screen fall further and further behind.
+So in cloud mode the pipeline hands each sample out and goes on; answers come back later and are applied on the next
+frame, oldest first. Smoothing (14 of 20) and the 3 s / 10 min timers are unchanged; they just see the answers later,
+which is exactly the cloud delay Step 9 measures.
+
+- **Batching** (`CloudBatcher`): 5 samples per request (= 1 s at 5 classifications/s) or after 1 s: 1 request/s
+  instead of 5. Only one request at a time; if it is slow, the next one takes everything that waited. At most 25
+  samples wait (offline), the oldest are dropped. Answers to requests sent before a recalibration / mode switch are
+  ignored.
+- **Request** (`HttpPredictTransport`): `POST /predict/batch`, no login (the endpoint is public on purpose). Timeouts
+  3 s (connect) / 5 s (read, a Cloud Run cold start takes a few seconds). The connection is kept open between
+  requests (keep-alive), otherwise every request would pay a new TLS handshake.
+- **Latency** (`LatencyStats`, `latency.csv` next to `frames.csv`): one row per cloud request / on-device model run:
+  `t_ms, mode, samples, wait_ms, round_trip_ms, server_ms, network_ms, request_bytes, response_bytes, ok, error`.
+  network = round trip − `server_ms`. Live mean / p95 of the last 100 in the Developer panel. `meta.csv` records the
+  mode and server address.
+- **No internet:** the status panel says "Can't reach the cloud" (posture is not updated). No automatic fallback to
+  on-device: that behaviour is one of the Step 9 measurements.
+- **UI:** the On this phone / Cloud switch and server address field already existed in Settings (Zenon); now connected.
+
+**Tests:** 20 new JVM tests (batching, statistics, pipeline in cloud mode, `latency.csv`). All 65 plain-Kotlin tests
+(new + existing pipeline, state machine, calibration features, session) were compiled and run on the PC with the Kotlin
+compiler: all pass. The Android parts (ViewModel, screens, HTTP request) are checked by building in Android Studio.
+
+**Check on the phone:** Settings → Developer tools on → Classification: Cloud → back to the monitor. The Developer
+panel shows "Cloud · round trip … ms (p95 …) · network … ms · 0 errors"; posture still reacts, about 1 s later than
+on-device. Airplane mode → "Can't reach the cloud"; back online → it recovers by itself.
+
 ---
 
 ## 4. Problems and how they were solved
@@ -399,6 +433,7 @@ a baseline run with only the screen on).
 | P3 | Self-test on the phone: **10/20 labels differ from Python** | Bug in **ONNX Runtime 1.27.0**: correct probabilities, but the `label` output was always 1 for our RandomForest. Reproduced in Python: 1.25.1 ✅, **1.26.0 ❌ (wrong probabilities and labels)**, **1.27.0 ❌ (wrong label)**, 1.28–1.32 ✅ | ONNX Runtime Android pinned to **1.25.1**; decision taken from probabilities; self-test also reports if the raw `label` is wrong. Rule in `AGENTS.md`. The cloud server must also avoid 1.26/1.27 |
 | P4 | Phone setup for development | Android apps are installed over USB from Android Studio | Developer options → USB debugging on; Samsung **Auto Blocker off** (it blocks USB commands); accept "Allow USB debugging" |
 | P5 | CSV files never reach GitHub, including the training data | `.gitignore` ignores every `*.csv` file, so `data/posture_data.csv` and all result tables are not in the repo. A fresh clone cannot run `rebuild_scaler.py` (needed for `scaler.pkl`) or `check_onnx.py` | Add the needed files on purpose: `git add -f data/posture_data.csv` and the small result tables; large per-frame landmark files stay local |
+| P6 | With only the face in the picture, the app said **"Looking good"** | MediaPipe returns all 33 landmarks as soon as it finds a person and **guesses** the ones outside the image; the model then judged guessed shoulder positions (mostly "good"). The desktop app had the same rule ("classify every detected pose") | A frame is judged only if the nose and both shoulders have MediaPipe visibility ≥ 0.5; otherwise it counts as "no person" (timers reset) and the screen says "Not fully in view". Sessions recorded before this (Step 6) used the old rule in `person_visible` |
 
 ---
 
@@ -467,6 +502,12 @@ nothing and add network time (to measure in Step 8).
 | `android/app/src/main/java/com/postureguard/session/*` | 6 | Guided scenario, session recorder (CSV), battery reader |
 | `android/app/src/test/java/com/postureguard/session/SessionTest.kt` | 6 | JVM unit tests (5) |
 | `src/evaluation/evaluate_phone_session.py` | 6 | Evaluates a recorded phone session (accuracy, delay, battery) |
+| `android/app/src/main/java/com/postureguard/remote/CloudBatcher.kt` | 8 | Batches samples for the cloud (5 per request) |
+| `android/app/src/main/java/com/postureguard/remote/HttpPredictTransport.kt` | 8 | `POST /predict/batch` |
+| `android/app/src/main/java/com/postureguard/remote/LatencyStats.kt` | 8 | Latency record + live mean / p95 |
+| `android/app/src/test/java/com/postureguard/remote/*`, `posture/PosturePipelineCloudTest.kt`, `session/SessionLatencyTest.kt` | 8 | JVM unit tests (20) |
+| `src/evaluation/evaluate_phone_session.py` (latency part) | 9 | Summarizes `latency.csv` per mode + `latency.png` |
+| `src/evaluation/compare_sessions.py` | 9 | On-device vs cloud table from several evaluated sessions |
 | `docs/PROGRESS.md` | – | This report                                                                   |
 
 ### How to reproduce
@@ -483,9 +524,14 @@ Android: open `android/` in Android Studio → Sync → Run on the phone → pos
 
 ---
 
-## 7. Next: Step 8 (cloud mode)
-- `RemoteClassifier` calling `/predict/batch` on `https://posture-api-966260446085.europe-west8.run.app` (server address as a setting).
-- Latency logging: round trip vs `server_ms` (difference = network time).
-- On-device / Cloud switch in the test screen.
+## 7. Next: Step 9 (evaluation: on-device vs cloud)
+- Guided test (Developer tools → Record) in each mode: accuracy / sign delay from `frames.csv`, latency from
+  `latency.csv` (mean, p95, network share), data sent per minute (bytes columns).
+- Without internet: what the app does in cloud mode (airplane mode during a recording).
+- Battery: ~30 min unplugged per mode, same brightness.
+- Scripts are ready: `evaluate_phone_session.py <session>` now also summarizes `latency.csv` (mean / median / p95,
+  network time, first request = cold start, errors, requests and kB per minute) and draws `latency.png`;
+  `compare_sessions.py <session> <session> ...` builds the mode × metric table (per session and mean per mode).
+- Note the network (Wi-Fi or mobile data) for every cloud run.
 
 Team split for the rest of the project (who connects the app to the cloud): SKILL.md, section 2.

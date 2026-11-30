@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.LifecycleOwner
 import com.postureguard.posture.Prediction
+import com.postureguard.remote.ClassifierMode
 import com.postureguard.ui.common.CameraCard
 import com.postureguard.ui.common.RequireCameraPermission
 import com.postureguard.ui.components.Gap
@@ -133,8 +134,15 @@ private fun statusLook(state: MonitorUiState): StatusLook {
     val posture = state.posture
     return when {
         state.error != null -> StatusLook("Problem", "Something went wrong", state.error, StatusColors.Bad, null, null)
+        state.classifierMode != ClassifierMode.ON_DEVICE && state.cloudProblem != null -> StatusLook(
+            "Cloud", "Can't reach the cloud",
+            "Posture isn't being updated (${state.cloudProblem}). Check the internet, or choose \"On this phone\" in Settings.",
+            StatusColors.Bad, null, null,
+        )
         !state.modelReady || posture == null ->
             StatusLook("Starting", "Getting ready…", "Starting the camera and the posture model.", Grey500, null, null)
+        posture.partlyVisible ->
+            StatusLook("Paused", "Not fully in view", "The camera needs to see your face and both shoulders. Move back a little or adjust the phone.", Grey500, null, null)
         !posture.personVisible ->
             StatusLook("Paused", "No one in view", "Sit in front of the phone so your head and shoulders are visible.", Grey500, null, null)
         posture.badPostureShown -> StatusLook(
@@ -221,9 +229,14 @@ private fun DeveloperPanel(state: MonitorUiState, viewModel: MonitorViewModel) {
             Gap(8.dp)
             val muted = MaterialTheme.colorScheme.onSurfaceVariant
             Text(
-                fmt("Pose %.1f FPS · model %.1f×/s · %.2f ms", state.poseFps, state.classificationsPerSecond, state.classifyMs),
+                if (state.classifierMode == ClassifierMode.ON_DEVICE) {
+                    fmt("Pose %.1f FPS · model %.1f×/s · %.2f ms", state.poseFps, state.classificationsPerSecond, state.classifyMs)
+                } else {
+                    fmt("Pose %.1f FPS", state.poseFps)
+                },
                 style = MaterialTheme.typography.bodySmall, color = muted,
             )
+            Text(latencyLine(state), style = MaterialTheme.typography.bodySmall, color = muted)
             state.posture?.let {
                 Text(
                     fmt("Smoothed: %s · bad for %.1f s", if (it.smoothedLabel == Prediction.BAD) "bad" else "good", it.badSeconds),
@@ -295,3 +308,18 @@ private fun RecordingCard(recording: RecordingUi) {
 }
 
 private fun fmt(format: String, vararg args: Any) = String.format(Locale.US, format, *args)
+
+/** Step 8: where the model runs and how long an answer takes (mean and p95 of the last 100). */
+private fun latencyLine(state: MonitorUiState): String {
+    val l = state.latency
+    if (state.classifierMode == ClassifierMode.ON_DEVICE) {
+        return if (l == null || l.count == 0) "On this phone" else fmt("On this phone · model %.2f ms (p95 %.2f)", l.meanMs, l.p95Ms)
+    }
+    if (l == null || (l.count == 0 && l.errors == 0)) return "Cloud · waiting for the first answer"
+    return buildString {
+        append(fmt("Cloud · round trip %.0f ms (p95 %.0f)", l.meanMs, l.p95Ms))
+        l.meanNetworkMs?.let { append(fmt(" · network %.0f ms", it)) }
+        append(" · ${l.errors} errors")
+        if (state.cloudDroppedSamples > 0) append(" · ${state.cloudDroppedSamples} dropped")
+    }
+}

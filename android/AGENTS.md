@@ -28,7 +28,9 @@ Full plan, decisions and team split: `../.claude/skills/posture-mobile/SKILL.md`
   - `pose/`: `PoseDetector` (MediaPipe wrapper)
   - `posture/`: `FeatureExtractor`, `Normalizer`, `PostureClassifier`, `LocalOnnxClassifier`,
     `PostureStateMachine`. **Plain Kotlin, no `android.*` imports**, unit-tested on the JVM.
-  - `remote/`: `RemoteClassifier` (cloud `/predict`), latency logging
+  - `remote/`: `ClassifierMode`; cloud mode (Step 8): `CloudBatcher` (5 samples per request, one request in flight,
+    max 25 waiting), `HttpPredictTransport` (`/predict/batch`, no token, keep-alive), `LatencyStats` / `LatencyRecord`
+    (`latency.csv`). The pipeline never waits for the network: answers come back via `PosturePipeline.addLatePredictions`.
   - `calibration/`: `CalibrationManager`, `CalibrationRepository` (DataStore)
   - `alert/`: `AlertManager`
   - `settings/`: `SettingsRepository` (DataStore): classifier mode, server URL, developer tools switch

@@ -62,7 +62,7 @@ Team project (3 people). This file is the shared source of truth for humans and 
 |---|---|---|
 | D1 | **Native Android, Kotlin**, Jetpack Compose UI. **iOS is out of scope**: two of us have iPhones but nobody has a Mac (Xcode, needed to build for iPhone, is macOS-only). Kotlin Multiplatform / Flutter / React Native rejected: all need a Mac for iOS too, and the course is taught in Kotlin. | Decided |
 | D2 | Pose detection runs **on the phone** (MediaPipe). Images/video are **never** sent to the cloud or edge; only the 9 landmark numbers. | Decided |
-| D3 | Where the good/bad classification runs: **on-device by default** (`LocalOnnxClassifier`, works offline, ~1 ms). A **cloud mode** (`RemoteClassifier` → Nuno's `/predict`) is built too, switchable in the app, used for the **on-device vs cloud comparison** required by the course. Later the same `RemoteClassifier` can point at the PC (edge mode, D8). Friend's 5 s task verification: **in the cloud** (`POST /tasks/{id}/result`, the server runs the same model). | Decided |
+| D3 | Where the good/bad classification runs: **on-device by default** (`LocalOnnxClassifier`, works offline, ~1 ms). A **cloud mode** (`CloudBatcher` + `HttpPredictTransport` → Nuno's `/predict/batch`) is built too, switchable in the app, used for the **on-device vs cloud comparison** required by the course. Later the same cloud client can point at the PC (edge mode, D8). Friend's 5 s task verification: **in the cloud** (`POST /tasks/{id}/result`, the server runs the same model). | Decided |
 | D4 | Model format on the phone: **ONNX** (scaler + RandomForest exported together with `skl2onnx`), run with ONNX Runtime Android. The same `.onnx` file is what the cloud stores and serves. (LiteRT is for neural networks and can't run a scikit-learn RandomForest directly.)"ONNX Runtime 1.25.1 on Android (1.26/1.27 give wrong results). Decide from probabilities, not label. | Proposed |
 | D5 | MVP scope for Emilia: calibration + monitoring + red "Bad posture" sign at 3 s + 10-minute alert, with a **minimal UI just for testing**. **Not now:** profile list, sessions/statistics, overlay, polished UI (Zenon). | Decided |
 | D6 | **Two-level feedback.** (1) Bad posture ≥ 3 s → red "Bad posture" sign on screen only, **no vibration/sound**. (2) **10 min of continuous bad posture** → alert (MVP: simple on-screen alert dialog; later this event may also notify the friend). The alert fires **once per bad episode**; the 10-min timer resets as soon as posture is good again. | Decided |
@@ -147,6 +147,9 @@ confidence = predict_proba(scaled)[pred]
   `LongBadPostureAlert` **once** for that episode (MVP: on-screen alert dialog). Smoothed label good → reset
   `badSince` and allow the alert again next episode.
 - **No person detected:** reset the bad and good timers.
+- **Only part of the person visible** (nose or a shoulder with MediaPipe visibility < 0.5, e.g. only the face): treated
+  like "no person": not classified, timers reset, the screen says "Not fully in view". MediaPipe guesses the
+  positions of out-of-view landmarks, and judging guesses mostly gave "good". (Stricter than the desktop app.)
 - Real-world delay ≈ 2.8 s (smoothing fills up) + 3 s threshold ≈ 6 s. Same as the desktop app; **kept on purpose** (D7).
 
 ⚠️ Difference from desktop: Python's 10-min `STRETCH_LIMIT` is **cumulative** (bad time adds up and only
@@ -182,9 +185,10 @@ CameraX (front camera, landscape, 4:3, ImageAnalysis STRATEGY_KEEP_ONLY_LATEST)
   └─► rotate upright + mirror horizontally
        └─► PoseDetector (MediaPipe PoseLandmarker, full model, LIVE_STREAM)
             └─► FeatureExtractor (9 floats) ─► Normalizer (− calibration)
-                 └─► PostureClassifier (interface), wrapped in TimedClassifier (logs latency)
-                 │     ├─ LocalOnnxClassifier            (on-device, MVP, default)
-                 │     └─ RemoteClassifier(baseUrl)      (cloud now; edge later = same class, PC's URL)
+                 └─► on-device (default): LocalOnnxClassifier, answer on the same frame
+                 │   cloud: CloudBatcher (5 samples / 1 s) ─► HttpPredictTransport ─► /predict/batch,
+                 │          answers fed back later (PosturePipeline.addLatePredictions); edge later = PC's URL
+                 │   both: latency per model run / request ─► LatencyStats + latency.csv
                  └─► PostureStateMachine (smoothing + 3 s timer)
                        └─► MonitorViewModel: StateFlow<PostureState> + event Flow
                              ├─► MonitorScreen (UI)
@@ -201,13 +205,13 @@ Packages:
 - `pose/`: `PoseDetector` wrapper around MediaPipe
 - `posture/`: `FeatureExtractor`, `Normalizer`, `PostureClassifier`, `LocalOnnxClassifier`, `PostureStateMachine`.
   **Plain Kotlin, no Android imports**, so it can be unit-tested on the JVM.
-- `remote/`: `RemoteClassifier`, `TimedClassifier`, `ClassifierMode`, server URL setting
+- `remote/`: `ClassifierMode`, `CloudBatcher`, `HttpPredictTransport`, `LatencyStats` (server URL setting in `settings/`)
 - `calibration/`: `CalibrationManager` (5.4), `CalibrationRepository` (DataStore)
 - `alert/`: `AlertManager`
 - `ui/`: `CalibrationScreen`, `MonitorScreen` (Compose)
 
 ### 6.3 3-tier upgrade (only after 2-tier works)
-Extra work, estimated **~2–3 days across the team**, because the `/predict` server and `RemoteClassifier` already
+Extra work, estimated **~2–3 days across the team**, because the `/predict` server and the cloud client already
 exist from 2-tier:
 1. Run the same `/predict` server on the PC (`uvicorn ... --host 0.0.0.0`).
 2. Edge sends **per-minute summaries** to the cloud (seconds good/bad, number of alerts) instead of raw samples
@@ -236,6 +240,7 @@ data class PostureState(
     val confidence: Float,
     val badSeconds: Float,
     val badPostureShown: Boolean,  // badSeconds ≥ 3 s → red "Bad posture" sign
+    val partlyVisible: Boolean = false, // person detected, but nose or a shoulder not clearly in view
 )
 sealed interface PostureEvent {
     data object LongBadPostureAlert : PostureEvent  // 10 min continuous bad, once per episode → later "notify friend"
@@ -306,30 +311,23 @@ sealed interface PostureEvent {
 - 1-hour battery/heat check while charging.
 
 ### Step 8: Cloud mode (2-tier) · 1 day · server live at `https://posture-api-966260446085.europe-west8.run.app`
-- `RemoteClassifier(baseUrl)` using the batch API (5 samples once per second), server URL as a setting.
-- `TimedClassifier` wrapper: log per-classification latency (send → answer) to a CSV/log file.
-- Test-UI switch **On-device / Cloud**.
+- Settings switch **On this phone / Cloud** + server address → `MonitorViewModel` sets
+  `PosturePipeline.deferClassification`.
+- Cloud: `CloudBatcher` sends 5 samples at once (or after 1 s) to `/predict/batch` through `HttpPredictTransport`,
+  one request at a time, at most 25 waiting samples. The pipeline never waits for the network: answers are applied
+  on the next frame, so smoothing and timers are unchanged, only delayed by the real cloud latency.
+- Latency: one row per on-device model run / cloud request → `latency.csv` in recorded sessions, live mean/p95 in the
+  Developer panel (round trip, `server_ms`, network = round trip − server_ms, waiting time in the batch, bytes, errors).
+- No internet: the monitor shows "Can't reach the cloud"; no automatic fallback (measured in Step 9).
 
 ### Step 9: Evaluation · 1 day
 - Same test scenario in each mode; measure latency (mean, p95), behaviour without internet, data sent per minute,
   battery over e.g. 30 min. Table: mode × metric. Discuss with the edge/cloud formulas from the intro slides.
 
 ### Step 10 (optional): 3-tier upgrade
-- Section 6.3. On the phone only: add `EDGE` to the switch (same `RemoteClassifier`, PC's URL) + cleartext config.
+- Section 6.3. On the phone only: add `EDGE` to the switch (same cloud client, PC's URL) + cleartext config.
 
 **Estimate:** ~1.5–2 weeks to working on-device MVP, + ~2 days for cloud mode and evaluation.
-
-## 8. Physical setup / testing tips
-- Phone upright in landscape (a cheap stand is better than leaning on the wall: reproducible angle), lens ≈ chin
-  height, user centered with shoulders clearly visible, **no window behind the user** (backlight hurts detection).
-- Distance (~80–110 cm at the end of the desk) makes movements look smaller than on the laptop (~50–70 cm).
-  Calibration removes position, **not scale**. If mild slouching is missed, move the phone closer or higher. A
-  long-term fix is scale-invariant features (divide by shoulder width from calibration), but that needs **new**
-  training data (see `posture_data.csv` note in section 4).
-- Test videos: put an `.mp4` in `data/test_frames/`, run `python src/core/evaluate_external_test.py`, add segments
-  to `GROUND_TRUTH` in `src/core/add_ground_truth.py`, run it. First ≥ 5 s of the video must be good posture
-  (used for calibration). Ignore `FA/h` on short videos (extrapolated to one hour → huge numbers).
-- Emulator (Zenon, Nuno): AVD → Camera Front: **Webcam0** to use the laptop webcam; host PC = `10.0.2.2`.
 
 ## 9. Open questions
 - 3-tier upgrade: who owns the edge part (running the server on the PC + summaries to the cloud)?

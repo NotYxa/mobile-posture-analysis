@@ -1,5 +1,6 @@
 package com.postureguard.session
 
+import com.postureguard.remote.LatencyRecord
 import java.io.BufferedWriter
 import java.io.File
 import java.util.Locale
@@ -37,6 +38,7 @@ class SessionRecorder(val folder: File, meta: Map<String, String>) : AutoCloseab
 
     private val frames: BufferedWriter
     private val battery: BufferedWriter
+    private val latency: BufferedWriter
     var frameCount = 0
         private set
 
@@ -50,6 +52,8 @@ class SessionRecorder(val folder: File, meta: Map<String, String>) : AutoCloseab
         frames.write(FRAME_HEADER + "\n")
         battery = File(folder, "battery.csv").bufferedWriter()
         battery.write(BATTERY_HEADER + "\n")
+        latency = File(folder, "latency.csv").bufferedWriter()
+        latency.write(LATENCY_HEADER + "\n")
     }
 
     fun writeFrame(r: FrameRecord) {
@@ -77,14 +81,27 @@ class SessionRecorder(val folder: File, meta: Map<String, String>) : AutoCloseab
     }
 
     /** Write buffered rows to the file (call about once per second, so little is lost if the app is killed). */
+    /** Step 8: one model run (on-device) or one cloud request, same columns for both (input for Step 9). */
+    fun writeLatency(r: LatencyRecord) {
+        latency.write(
+            listOf(
+                r.tMs.toString(), r.mode, r.samples.toString(), fmtD("%.1f", r.waitMs), fmtD("%.3f", r.roundTripMs),
+                r.serverMs?.let { fmtD("%.3f", it) } ?: "", r.networkMs?.let { fmtD("%.3f", it) } ?: "",
+                r.requestBytes.toString(), r.responseBytes.toString(), if (r.ok) "1" else "0", csv(r.error ?: ""),
+            ).joinToString(",") + "\n"
+        )
+    }
+
     fun flush() {
         frames.flush()
         battery.flush()
+        latency.flush()
     }
 
     override fun close() {
         frames.close()
         battery.close()
+        latency.close()
     }
 
     companion object {
@@ -98,8 +115,11 @@ class SessionRecorder(val folder: File, meta: Map<String, String>) : AutoCloseab
             "smoothed", "sign_shown", "bad_seconds",
         ) + FEATURE_COLUMNS).joinToString(",")
         const val BATTERY_HEADER = "t_ms,battery_percent,charging,temperature_c,current_ua,thermal_status"
+        const val LATENCY_HEADER =
+            "t_ms,mode,samples,wait_ms,round_trip_ms,server_ms,network_ms,request_bytes,response_bytes,ok,error"
 
         private fun fmt(format: String, value: Float) = String.format(Locale.US, format, value)
+        private fun fmtD(format: String, value: Double) = String.format(Locale.US, format, value)
         private fun csv(s: String) = if (s.contains(',') || s.contains('"')) "\"" + s.replace("\"", "\"\"") + "\"" else s
     }
 }

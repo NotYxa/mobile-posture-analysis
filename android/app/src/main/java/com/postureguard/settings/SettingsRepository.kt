@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.map
 
 /** App settings chosen by the user. */
 data class AppSettings(
-    /** Where classification runs. Only ON_DEVICE is wired up until Step 8 (cloud mode). */
+    /** Where classification runs (Step 8). EDGE = the same cloud client with the PC's address (optional 3-tier). */
     val classifierMode: ClassifierMode = ClassifierMode.ON_DEVICE,
     /** Address of the /predict server (D8: a setting, never hard-coded). */
     val serverUrl: String = DEFAULT_SERVER_URL,
