@@ -1,9 +1,11 @@
 package com.postureguard.cloud
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -11,37 +13,49 @@ import java.net.URL
 import java.time.Instant
 
 /**
- * Client for Nuno's cloud API (cloud/README.md on branch feat/cloud-predict).
+ * Client for the PostureGuard cloud API (cloud/README.md). Started by Zenon, auth + error handling by Nuno.
  * No extra libraries: HttpURLConnection + org.json (both built into Android).
  *
- * [baseUrl] = the "Server address" setting (D8), e.g. http://10.0.2.2:8000 from the emulator.
- * [token] = what goes after "Authorization: Bearer ". Today a dev token "dev:<uid>:<email>"
- * (server started with DEV_AUTH=true); later the Firebase ID token.
- * All calls run on Dispatchers.IO and throw [CloudException] on any failure.
+ * [baseUrl] = the "Server address" setting (D8): the Cloud Run URL, or http://localhost:8000 for a server on
+ * the laptop (with `adb reverse tcp:8000 tcp:8000`, works on the emulator and on a USB phone).
+ * [tokenProvider] returns the Firebase ID token (AccountRepository::idToken) and is asked before EVERY request,
+ * because tokens expire after 1 hour. If the server still answers 401, the token is renewed once and the request
+ * repeated. null = no sign-in needed (e.g. /predict).
+ * All calls run on Dispatchers.IO and throw [CloudException] on any failure (never a raw IOException/JSONException).
  */
-class CloudApi(private val baseUrl: String, private val token: String?) {
+class CloudApi(
+    private val baseUrl: String,
+    private val tokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null,
+) {
 
     // --- account ------------------------------------------------------------------------------------
 
-    /** Call once after every sign-in: creates or updates my user row. */
+    /** Call once after every sign-in: creates or updates my user row. null keeps the name stored on the server. */
     suspend fun putMe(displayName: String?): UserProfile =
-        parseProfile(JSONObject(request("PUT", "/me", JSONObject().put("display_name", displayName ?: JSONObject.NULL))))
+        parse(request("PUT", "/me", JSONObject().put("display_name", displayName ?: JSONObject.NULL))) { parseProfile(JSONObject(it)) }
+
+    suspend fun me(): UserProfile = parse(request("GET", "/me")) { parseProfile(JSONObject(it)) }
+
+    /** Where the server sends push notifications for me: this phone's Firebase Cloud Messaging token. */
+    suspend fun putFcmToken(fcmToken: String) {
+        request("PUT", "/me/fcm-token", JSONObject().put("token", fcmToken))
+    }
 
     // --- friends ------------------------------------------------------------------------------------
 
-    suspend fun friends(): List<Friendship> {
-        val array = JSONArray(request("GET", "/friends"))
-        return (0 until array.length()).map { parseFriendship(array.getJSONObject(it)) }
+    suspend fun friends(): List<Friendship> = parse(request("GET", "/friends")) { text ->
+        val array = JSONArray(text)
+        (0 until array.length()).map { parseFriendship(array.getJSONObject(it)) }
     }
 
     suspend fun sendFriendRequest(email: String): Friendship =
-        parseFriendship(JSONObject(request("POST", "/friends", JSONObject().put("email", email.trim().lowercase()))))
+        parse(request("POST", "/friends", JSONObject().put("email", email.trim().lowercase()))) { parseFriendship(JSONObject(it)) }
 
     suspend fun acceptFriend(friendshipId: Int): Friendship =
-        parseFriendship(JSONObject(request("POST", "/friends/$friendshipId/accept")))
+        parse(request("POST", "/friends/$friendshipId/accept")) { parseFriendship(JSONObject(it)) }
 
     suspend fun setFavorite(friendshipId: Int, favorite: Boolean): Friendship =
-        parseFriendship(JSONObject(request("PUT", "/friends/$friendshipId/favorite", JSONObject().put("favorite", favorite))))
+        parse(request("PUT", "/friends/$friendshipId/favorite", JSONObject().put("favorite", favorite))) { parseFriendship(JSONObject(it)) }
 
     /** Unfriend, decline a request or cancel my own request. */
     suspend fun removeFriend(friendshipId: Int) {
@@ -53,18 +67,20 @@ class CloudApi(private val baseUrl: String, private val token: String?) {
     /** Reports a 10-minute alert; the server pushes it to my favorite friends. Returns who was notified. */
     suspend fun reportAlert(firedAtMillis: Long): List<String> {
         val body = JSONObject().put("fired_at", Instant.ofEpochMilli(firedAtMillis).toString())
-        val notified = JSONObject(request("POST", "/alerts", body)).optJSONArray("notified") ?: JSONArray()
-        return (0 until notified.length()).map { notified.getString(it) }
+        return parse(request("POST", "/alerts", body)) { text ->
+            val notified = JSONObject(text).optJSONArray("notified") ?: JSONArray()
+            (0 until notified.length()).map { notified.getString(it) }
+        }
     }
 
     /** Friend side: challenge [toUid] to hold good posture for 5 s. Returns the task id. */
     suspend fun sendChallenge(toUid: String): Int =
-        JSONObject(request("POST", "/tasks", JSONObject().put("to_uid", toUid))).getInt("id")
+        parse(request("POST", "/tasks", JSONObject().put("to_uid", toUid))) { JSONObject(it).getInt("id") }
 
     /** Challenges I received ("received") or sent ("sent"), newest first. Expired ones come back as "expired". */
-    suspend fun challenges(role: String): List<ChallengeTask> {
-        val array = JSONArray(request("GET", "/tasks?role=$role"))
-        return (0 until array.length()).map { parseTask(array.getJSONObject(it)) }
+    suspend fun challenges(role: String): List<ChallengeTask> = parse(request("GET", "/tasks?role=$role")) { text ->
+        val array = JSONArray(text)
+        (0 until array.length()).map { parseTask(array.getJSONObject(it)) }
     }
 
     /**
@@ -74,12 +90,36 @@ class CloudApi(private val baseUrl: String, private val token: String?) {
     suspend fun submitChallengeResult(taskId: Int, samples: List<FloatArray>): ChallengeTask {
         val rows = JSONArray()
         samples.take(MAX_SAMPLES).forEach { s -> rows.put(JSONArray().apply { s.forEach { put(it.toDouble()) } }) }
-        return parseTask(JSONObject(request("POST", "/tasks/$taskId/result", JSONObject().put("samples", rows))))
+        return parse(request("POST", "/tasks/$taskId/result", JSONObject().put("samples", rows))) { parseTask(JSONObject(it)) }
     }
 
     // --- plumbing -----------------------------------------------------------------------------------
 
-    private suspend fun request(method: String, path: String, body: JSONObject? = null): String = withContext(Dispatchers.IO) {
+    /** Sends the request; on 401 renews the sign-in token once and tries again. */
+    private suspend fun request(method: String, path: String, body: JSONObject? = null): String {
+        val first = token(forceRefresh = false)
+        return try {
+            send(method, path, body, first)
+        } catch (e: CloudException) {
+            if (e.status != 401 || tokenProvider == null) throw e
+            Log.i(TAG, "$method $path -> 401, renewing the sign-in token and retrying once")
+            send(method, path, body, token(forceRefresh = true) ?: throw e)
+        }
+    }
+
+    private suspend fun token(forceRefresh: Boolean): String? {
+        val provider = tokenProvider ?: return null
+        return try {
+            provider(forceRefresh)
+        } catch (e: CancellationException) {
+            throw e // the caller's coroutine was cancelled: not a network problem
+        } catch (e: Exception) { // e.g. FirebaseNetworkException while renewing an expired token
+            Log.w(TAG, "Could not get a sign-in token: $e")
+            throw CloudException(0, "Can't reach the sign-in service. Check the connection.")
+        }
+    }
+
+    private suspend fun send(method: String, path: String, body: JSONObject?, token: String?): String = withContext(Dispatchers.IO) {
         val url = baseUrl.trimEnd('/') + path
         val connection = try {
             URL(url).openConnection() as HttpURLConnection
@@ -107,12 +147,20 @@ class CloudApi(private val baseUrl: String, private val token: String?) {
             }
             text
         } catch (e: IOException) {
-            // e.g. server not running, wrong address, or http:// blocked by the network security config
+            // e.g. no internet, server not running, wrong address, or http:// blocked by the network security config
             Log.w(TAG, "$method $url failed: $e")
             throw CloudException(0, "Can't reach the server at $baseUrl")
         } finally {
             connection.disconnect()
         }
+    }
+
+    /** Turns an unexpected answer (not the JSON we expect) into a [CloudException] instead of a crash. */
+    private inline fun <T> parse(text: String, block: (String) -> T): T = try {
+        block(text)
+    } catch (e: JSONException) {
+        Log.w(TAG, "Unexpected answer from the server: $e; body: ${text.take(200)}")
+        throw CloudException(CloudException.BAD_RESPONSE, "Unexpected answer from the server")
     }
 
     /** FastAPI errors look like {"detail": "text"} or {"detail": [{"msg": ...}, ...]} (422). */
@@ -128,7 +176,8 @@ class CloudApi(private val baseUrl: String, private val token: String?) {
         }
         return when {
             !detail.isNullOrBlank() -> detail.replaceFirstChar { it.uppercase() }
-            status == 401 -> "Not signed in on the server"
+            status == 401 -> "Your sign-in expired. Sign in again."
+            status >= 500 -> "The server had a problem. Try again in a moment."
             else -> "Server error $status"
         }
     }

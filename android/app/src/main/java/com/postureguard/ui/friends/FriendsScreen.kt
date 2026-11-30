@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.postureguard.cloud.Friendship
@@ -119,7 +120,7 @@ fun FriendsScreen(viewModel: FriendsViewModel, onClose: () -> Unit, modifier: Mo
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Gap(16.dp)
-                    SignInForm(state.signingIn, viewModel::signIn)
+                    SignInForm(state.signingIn, viewModel::signIn, viewModel::signUp, viewModel::resetPassword)
                 }
             } else {
                 AddFriendForm(state.addingFriend, state.info, viewModel::addFriend)
@@ -222,38 +223,68 @@ private fun FavoriteStar(favorite: Boolean, enabled: Boolean, onToggle: () -> Un
 }
 
 /**
- * Test sign-in for the DEV_AUTH server: name + email, no password.
- * Replace with Firebase email/password sign-in once Nuno's Firebase project exists.
+ * Firebase email + password (Nuno; layout kept from Zenon's test form). "Create an account" adds a name field.
+ * Functional version: restyle freely, the ViewModel calls are signIn / signUp / resetPassword.
  */
 @Composable
-private fun SignInForm(signingIn: Boolean, onSignIn: (String, String) -> Unit) {
+private fun SignInForm(
+    signingIn: Boolean,
+    onSignIn: (email: String, password: String) -> Unit,
+    onSignUp: (name: String, email: String, password: String) -> Unit,
+    onResetPassword: (email: String) -> Unit,
+) {
+    var creating by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
     val focus = LocalFocusManager.current
+    val submit = {
+        focus.clearFocus()
+        if (creating) onSignUp(name, email, password) else onSignIn(email, password)
+    }
 
     // Landscape: everything on one row, so the button can't end up below the fold
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(
-            value = name, onValueChange = { name = it }, modifier = Modifier.weight(1f),
-            label = { Text("Your name") }, singleLine = true, shape = MaterialTheme.shapes.medium,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        )
+        if (creating) {
+            OutlinedTextField(
+                value = name, onValueChange = { name = it }, modifier = Modifier.weight(1f),
+                label = { Text("Your name") }, singleLine = true, shape = MaterialTheme.shapes.medium,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            )
+        }
         OutlinedTextField(
             value = email, onValueChange = { email = it }, modifier = Modifier.weight(1.3f),
             label = { Text("Email") }, singleLine = true, shape = MaterialTheme.shapes.medium,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { focus.clearFocus(); onSignIn(name, email) }),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+        )
+        OutlinedTextField(
+            value = password, onValueChange = { password = it }, modifier = Modifier.weight(1f),
+            label = { Text("Password") }, singleLine = true, shape = MaterialTheme.shapes.medium,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { submit() }),
         )
         PrimaryButton(
-            if (signingIn) "Signing in…" else "Sign in",
-            onClick = { focus.clearFocus(); onSignIn(name, email) },
+            when {
+                signingIn -> "Please wait…"
+                creating -> "Create account"
+                else -> "Sign in"
+            },
+            onClick = { submit() },
             modifier = Modifier.padding(top = 8.dp), // line up with the text boxes (their label sits above)
-            enabled = !signingIn && email.isNotBlank(),
+            enabled = !signingIn && email.isNotBlank() && password.isNotEmpty(),
         )
     }
-    Gap(6.dp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextLink(
+            if (creating) "I already have an account" else "Create an account",
+            onClick = { creating = !creating },
+            modifier = Modifier.offset(x = (-8).dp),
+        )
+        if (!creating) TextLink("Forgot password?", onClick = { onResetPassword(email) })
+    }
     Text(
-        "Test sign-in (server in dev mode). Real accounts come with Firebase.",
+        if (creating) "At least 6 characters. Your friends add you by this email." else "Sign in with your PostureGuard account.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )

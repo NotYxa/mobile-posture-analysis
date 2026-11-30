@@ -16,7 +16,13 @@ python -m pytest -v                         # 26 tests, no Firebase needed
 # server without Firebase, with dev tokens (for testing from the emulator):
 FIREBASE_ENABLED=false DEV_AUTH=true uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
 ```
-Interactive docs: http://localhost:8000/docs · from the Android Emulator the host is `http://10.0.2.2:8000`.
+Interactive docs: http://localhost:8000/docs.
+
+**From the app** (emulator or a phone on USB): run `adb reverse tcp:8000 tcp:8000` and set the server address in
+the app's Settings to `http://localhost:8000` (plain http is allowed only for localhost, see
+`android/app/src/main/res/xml/network_security_config.xml`). The app signs in with **real Firebase accounts**, so
+the local server must run *with* Firebase (`GOOGLE_APPLICATION_CREDENTIALS`, not `FIREBASE_ENABLED=false`).
+Without the key file, test against the deployed server instead (the app's default address).
 
 With real Firebase: `export GOOGLE_APPLICATION_CREDENTIALS=~/keys/<service-account>.json` and start
 without the two flags. **Never commit the service-account file.**
@@ -28,7 +34,8 @@ without the two flags. **Never commit the service-account file.**
 2. Every request except `/health`, `/predict*` and `/model*` sends `Authorization: Bearer <ID token>`.
 3. After each sign-in the app calls `PUT /me` once (creates/updates the user), then `PUT /me/fcm-token`.
 
-Dev mode (`DEV_AUTH=true`, local only): `Authorization: Bearer dev:<uid>:<email>`, e.g. `dev:emilia:emilia@test.com`.
+Dev mode (`DEV_AUTH=true`, local only, for curl and tests): `Authorization: Bearer dev:<uid>:<email>`, e.g.
+`dev:emilia:emilia@test.com`. The Android app no longer uses dev tokens.
 
 ## API
 

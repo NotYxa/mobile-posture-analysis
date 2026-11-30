@@ -6,9 +6,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.postureguard.account.Account
 import com.postureguard.account.AccountRepository
+import com.postureguard.account.SignInResult
 import com.postureguard.cloud.CloudApi
 import com.postureguard.cloud.CloudException
 import com.postureguard.cloud.Friendship
+import com.postureguard.push.PushEvent
+import com.postureguard.push.PushEvents
 import com.postureguard.settings.AppSettings
 import com.postureguard.settings.SettingsRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,29 +70,42 @@ class FriendsViewModel(application: Application) : AndroidViewModel(application)
                     if (account != null && changed) refresh()
                 }
         }
+        // Push (Nuno): a friend request / acceptance arrived -> refresh the list at once
+        viewModelScope.launch {
+            PushEvents.events.collect { event ->
+                if (event is PushEvent.FriendRequest || event is PushEvent.FriendAccepted) refresh()
+            }
+        }
     }
 
-    private fun api(account: Account? = _state.value.account) = CloudApi(_state.value.serverUrl, account?.token)
+    /** Signed-in client: asks Firebase for a fresh token before every request. */
+    private fun api() = CloudApi(_state.value.serverUrl, accounts::idToken)
 
     // --- sign-in --------------------------------------------------------------------------------------
 
-    /** Test sign-in (DEV_AUTH server): registers the user on the server, then remembers them on the phone. */
-    fun signIn(name: String, email: String) {
-        val cleanEmail = email.trim().lowercase()
-        if (!Account.isValidEmail(cleanEmail)) {
-            _state.update { it.copy(error = "Enter a valid email address") }
+    /** Firebase email + password sign-in, then registration on our server (AccountRepository). */
+    fun signIn(email: String, password: String) {
+        if (!validate(email, password)) return
+        authenticate { accounts.signIn(email, password) }
+    }
+
+    /** Creates a Firebase account (password >= 6 characters) and registers it on our server. */
+    fun signUp(name: String, email: String, password: String) {
+        if (!validate(email, password)) return
+        authenticate { accounts.signUp(name, email, password) }
+    }
+
+    /** Firebase emails a link to choose a new password. */
+    fun resetPassword(email: String) {
+        if (!Account.isValidEmail(email)) {
+            _state.update { it.copy(error = "Enter your email address first", info = null) }
             return
         }
-        val account = Account(Account.uidFromEmail(cleanEmail), cleanEmail, name.trim())
-        _state.update { it.copy(signingIn = true, error = null) }
         viewModelScope.launch {
-            try {
-                api(account).putMe(account.displayName.ifBlank { null })
-                accounts.save(account) // triggers refresh() through the collector above
-            } catch (e: CloudException) {
-                _state.update { it.copy(error = e.message) }
-            } finally {
-                _state.update { it.copy(signingIn = false) }
+            val error = accounts.sendPasswordReset(email)
+            _state.update {
+                if (error == null) it.copy(info = "Password reset email sent to ${email.trim()}", error = null)
+                else it.copy(error = error.message, info = null)
             }
         }
     }
@@ -97,6 +113,29 @@ class FriendsViewModel(application: Application) : AndroidViewModel(application)
     fun signOut() {
         viewModelScope.launch { accounts.signOut() }
         _state.update { it.copy(friendships = emptyList(), error = null, info = null) }
+    }
+
+    private fun validate(email: String, password: String): Boolean {
+        val error = when {
+            !Account.isValidEmail(email) -> "Enter a valid email address"
+            password.isEmpty() -> "Enter your password"
+            else -> null
+        }
+        _state.update { it.copy(error = error, info = null) }
+        return error == null
+    }
+
+    /** On success the account flow above emits the user and loads the friend list. */
+    private fun authenticate(block: suspend () -> SignInResult) {
+        _state.update { it.copy(signingIn = true, error = null, info = null) }
+        viewModelScope.launch {
+            try {
+                val result = block()
+                if (result is SignInResult.Failure) _state.update { it.copy(error = result.error.message) }
+            } finally {
+                _state.update { it.copy(signingIn = false) }
+            }
+        }
     }
 
     // --- friends --------------------------------------------------------------------------------------
@@ -159,9 +198,9 @@ class FriendsViewModel(application: Application) : AndroidViewModel(application)
     /** Called on LongBadPostureAlert. Silent: the user is not interrupted if it fails (e.g. offline). */
     fun reportAlert(firedAtMillis: Long = System.currentTimeMillis()) {
         viewModelScope.launch {
-            val account = accounts.account.first() ?: return@launch
+            accounts.account.first() ?: return@launch // not signed in: nobody to notify
             try {
-                val notified = CloudApi(settings.settings.first().serverUrl, account.token).reportAlert(firedAtMillis)
+                val notified = CloudApi(settings.settings.first().serverUrl, accounts::idToken).reportAlert(firedAtMillis)
                 Log.i(TAG, "Alert reported, notified: $notified")
             } catch (e: CloudException) {
                 Log.w(TAG, "Could not report the alert: ${e.message}")

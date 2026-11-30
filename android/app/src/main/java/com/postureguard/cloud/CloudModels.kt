@@ -43,5 +43,17 @@ data class ChallengeTask(
     val passed: Boolean get() = status == "passed"
 }
 
-/** The server answered with an error (or could not be reached: [status] = 0). */
-class CloudException(val status: Int, message: String) : Exception(message)
+/**
+ * The server answered with an error ([status] = HTTP code), could not be reached ([status] = 0),
+ * or answered something unreadable ([status] = [BAD_RESPONSE]). [message] is ready to show on screen.
+ */
+class CloudException(val status: Int, message: String) : Exception(message) {
+    /** No internet / server unreachable: worth retrying later. */
+    val isOffline: Boolean get() = status == 0
+    /** The server didn't accept the sign-in (even after renewing the token): sign in again. */
+    val isUnauthorized: Boolean get() = status == 401
+
+    companion object {
+        const val BAD_RESPONSE = -1
+    }
+}
