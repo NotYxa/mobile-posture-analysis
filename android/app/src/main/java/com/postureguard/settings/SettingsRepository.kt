@@ -19,8 +19,11 @@ data class AppSettings(
     val developerTools: Boolean = false,
 ) {
     companion object {
-        /** The host PC as seen from the Android Emulator (Nuno's server on port 8000). */
-        const val DEFAULT_SERVER_URL = "http://10.0.2.2:8000"
+        /**
+         * The deployed server (Nuno, Google Cloud Run, Milan). For a server on the laptop use
+         * http://localhost:8000 together with `adb reverse tcp:8000 tcp:8000` (emulator and USB phone).
+         */
+        const val DEFAULT_SERVER_URL = "https://posture-api-966260446085.europe-west8.run.app"
     }
 }
 

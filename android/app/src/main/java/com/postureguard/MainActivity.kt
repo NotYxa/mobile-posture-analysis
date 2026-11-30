@@ -31,6 +31,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.lifecycleScope
 import com.postureguard.posture.PostureEvent
+import com.postureguard.push.Notifications
+import com.postureguard.ui.common.AskForNotificationPermission
 import com.postureguard.ui.calibration.CalibrationScreen
 import com.postureguard.ui.friends.ChallengeCard
 import com.postureguard.ui.friends.ChallengeViewModel
@@ -62,6 +64,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // The phone stands on the desk and watches the user: the screen must not turn off
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Push notifications (Nuno): the channel must exist before the first notification arrives
+        Notifications.createChannel(this)
 
         // 10 min of continuous bad posture -> tell the cloud, which notifies the favorite friends (D6 / D9)
         lifecycleScope.launch {
@@ -84,6 +88,10 @@ class MainActivity : ComponentActivity() {
                     var screen by rememberSaveable { mutableStateOf(Screen.LOADING) }
                     var settingsOpen by rememberSaveable { mutableStateOf(false) }
                     var friendsOpen by rememberSaveable { mutableStateOf(false) }
+
+                    // Signed in -> ask (Android 13+) whether we may show friends' notifications
+                    val friends by friendsViewModel.state.collectAsState()
+                    if (friends.account != null) AskForNotificationPermission()
 
                     // First screen: monitoring if a calibration is saved, otherwise the welcome screen
                     LaunchedEffect(hasCalibration) {

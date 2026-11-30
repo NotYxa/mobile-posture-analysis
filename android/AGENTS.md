@@ -37,8 +37,16 @@ Full plan, decisions and team split: `../.claude/skills/posture-mobile/SKILL.md`
   - `challenge/`: `ChallengeRecorder` (plain Kotlin, unit-tested): 3 s countdown + 5 s recording of the
     normalized features from `MonitorViewModel.challengeFrames` (read-only hook). The cloud judges them (D3).
     `ui/friends/ChallengeViewModel` checks the server every 15 s for challenges and answers (until FCM push).
-  - `account/`: `AccountRepository`, the signed-in user. For now a **test sign-in** for a server started with
-    `DEV_AUTH=true` (token `dev:<uid>:<email>`); swap in Firebase Auth later without changing callers.
+  - `account/` (Nuno): `AccountRepository` = Firebase Authentication (email + password). `signIn` / `signUp` /
+    `sendPasswordReset` / `signOut`; `account` emits the user only after the server registered it (`PUT /me`).
+    **Never store a token**: create clients with `CloudApi(url, accounts::idToken)` (or `accounts.api()`), so every
+    request gets a fresh Firebase ID token (they expire after 1 h; on 401 `CloudApi` renews it and retries once).
+    Errors come as `AuthError` / `CloudException` with a message ready for the screen.
+  - `push/` (Nuno): `PostureMessagingService` (FCM) receives the server's notifications; in the background Android
+    shows them itself, in the foreground the service shows them and emits a `PushEvent` on `PushEvents.events`
+    (friend request/accepted, posture alert, challenge, challenge result). The push token is sent to the server at
+    sign-in and when Firebase renews it; sign-out deletes it. Polling stays as a fallback.
+  - Firebase BoM **34.19.0**, not 35.x: 35.x libraries are compiled with Kotlin 2.4, this project uses Kotlin 2.2.
   - `ui/`: Compose screens + `ui/theme/`
     - `ui/theme/`: monochrome theme (black/white/greys); colour only for status (`StatusColors`). No dynamic colour.
     - `ui/components/`: shared building blocks (`PrimaryButton`, `SecondaryButton`, `Panel`, `StatTile`, ...).

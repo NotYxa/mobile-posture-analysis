@@ -5,6 +5,8 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.postureguard.account.AccountRepository
+import com.postureguard.push.PushEvent
+import com.postureguard.push.PushEvents
 import com.postureguard.challenge.ChallengeFrame
 import com.postureguard.challenge.ChallengeRecorder
 import com.postureguard.cloud.CloudApi
@@ -44,8 +46,8 @@ data class ChallengeUiState(
 )
 
 /**
- * Friend challenge, both sides (Zenon). Until push notifications exist (Nuno, FCM), the phone asks the server
- * every [POLL_MS] for new challenges and for answers to the ones it sent.
+ * Friend challenge, both sides (Zenon). A push notification (Nuno, FCM) makes the phone check at once; as a
+ * fallback it also asks the server every [POLL_MS] for new challenges and for answers to the ones it sent.
  *
  * Monitored side: Start -> 3 s countdown -> 5 s recording of the normalized features the phone's model judged
  * (MonitorViewModel.challengeFrames) -> upload -> the CLOUD classifies them and decides (D3) -> result.
@@ -74,11 +76,18 @@ class ChallengeViewModel(application: Application) : AndroidViewModel(applicatio
                 delay(POLL_MS)
             }
         }
+        // Push (Nuno): a challenge or a result arrived -> check now instead of at the next poll.
+        // The polling above stays as a fallback (no push permission, push delayed, ...).
+        viewModelScope.launch {
+            PushEvents.events.collect { event ->
+                if (event is PushEvent.Challenge || event is PushEvent.ChallengeResult) poll()
+            }
+        }
     }
 
     private suspend fun api(): CloudApi? {
-        val account = accounts.account.first() ?: return null
-        return CloudApi(settings.settings.first().serverUrl, account.token)
+        accounts.account.first() ?: return null
+        return CloudApi(settings.settings.first().serverUrl, accounts::idToken)
     }
 
     private suspend fun poll() {
