@@ -1,6 +1,6 @@
 ---
 name: posture-mobile
-description: Context, decisions and step-by-step plan for porting the posture_analysis app (Python + MediaPipe + RandomForest + Electron) to a native Android app in Kotlin with a cloud backend (2-tier first, optional 3-tier upgrade with the PC as edge node). Use whenever working on the mobile app, the Android port, the posture logic in Kotlin, exporting the model (ONNX), the cloud/edge /predict API, the on-device vs cloud comparison, the friend/multi-user feature, or when someone asks what the plan, team split or architecture is.
+description: Context, decisions and step-by-step plan for porting the posture_analysis app (Python + MediaPipe + RandomForest) to a native Android app in Kotlin with a cloud backend (2-tier first, optional 3-tier upgrade with the PC as edge node). Use whenever working on the mobile app, the Android port, the posture logic in Kotlin, exporting the model (ONNX), the cloud/edge /predict API, the on-device vs cloud comparison, the friend/multi-user feature, or when someone asks what the plan, team split or architecture is.
 ---
 
 # Posture guard → mobile (Android, Kotlin) + cloud
@@ -64,7 +64,7 @@ Team project (3 people). This file is the shared source of truth for humans and 
 | D2 | Pose detection runs **on the phone** (MediaPipe). Images/video are **never** sent to the cloud or edge; only the 9 landmark numbers. | Decided |
 | D3 | Where the good/bad classification runs: **on-device by default** (`LocalOnnxClassifier`, works offline, ~1 ms). A **cloud mode** (`RemoteClassifier` → Nuno's `/predict`) is built too, switchable in the app, used for the **on-device vs cloud comparison** required by the course. Later the same `RemoteClassifier` can point at the PC (edge mode, D8). Friend's 5 s task verification: **in the cloud** (`POST /tasks/{id}/result`, the server runs the same model). | Decided |
 | D4 | Model format on the phone: **ONNX** (scaler + RandomForest exported together with `skl2onnx`), run with ONNX Runtime Android. The same `.onnx` file is what the cloud stores and serves. (LiteRT is for neural networks and can't run a scikit-learn RandomForest directly.)"ONNX Runtime 1.25.1 on Android (1.26/1.27 give wrong results). Decide from probabilities, not label. | Proposed |
-| D5 | MVP scope for Emilia: calibration + monitoring + red "Bad posture" sign at 3 s + 10-minute alert, with a **minimal UI just for testing**. **Not now:** profile list, avatars/GIF, sessions/statistics, overlay, polished UI (Zenon). | Decided |
+| D5 | MVP scope for Emilia: calibration + monitoring + red "Bad posture" sign at 3 s + 10-minute alert, with a **minimal UI just for testing**. **Not now:** profile list, sessions/statistics, overlay, polished UI (Zenon). | Decided |
 | D6 | **Two-level feedback.** (1) Bad posture ≥ 3 s → red "Bad posture" sign on screen only, **no vibration/sound**. (2) **10 min of continuous bad posture** → alert (MVP: simple on-screen alert dialog; later this event may also notify the friend). The alert fires **once per bad episode**; the 10-min timer resets as soon as posture is good again. | Decided |
 | D7 | **Keep the ≈ 6 s delay** (≈ 2.8 s smoothing + 3 s timer), same as desktop. The smoothing filters short movements (reaching for a cup, looking at notes). Don't shrink the smoothing window. | Decided |
 | D8 | **Build 2-tier first (phone ↔ cloud), keep 3-tier (phone ↔ PC edge ↔ cloud) as an optional upgrade.** Design rule: the server address is a **setting, never hard-coded**, and edge and cloud run the **same** `/predict` server code. | Decided |
@@ -80,19 +80,17 @@ Data that naturally goes to the cloud anyway: accounts/login, the user's calibra
 "bad posture alert" events (needed to notify the friend), friend tasks and their results, the model file
 (versioned), later session statistics.
 
-## 4. The existing Python app (reference implementation)
+## 4. The Python side (model, data, evaluation)
 
 | File | What it is |
 |---|---|
-| `src/core/server.py` | **The logic to port.** WebSocket server: OpenCV camera → MediaPipe → features → model → smoothing/timers → JPEG frames to the Electron UI. |
 | `src/core/normalizer.py` | Feature normalization (subtract calibration). |
 | `models/posture_model.pkl` | `RandomForestClassifier` (100 trees, max_depth 10, random_state 42), scikit-learn 1.3.2. Classes: 0 = good, 1 = bad. |
 | `models/scaler.pkl` | `StandardScaler`, applied after normalization, before the model. |
 | `data/posture_data.csv` | Training data (already normalized deltas; it does **not** contain raw coordinates or the calibration, so it can't be converted to different feature definitions). |
-| `src/core/evaluate_external_test.py` | Runs every `data/test_frames/*.mp4` through the same logic as `server.py` (calibrates from the first 5 s) → `data/reports/<name>/wyniki_detekcji.csv`. |
+| `src/core/evaluate_external_test.py` | Runs every `data/test_frames/*.mp4` through the same logic as the app (calibrates from the first 5 s) → `data/reports/<name>/wyniki_detekcji.csv`. |
 | `src/core/add_ground_truth.py` | Adds ground-truth labels from time segments (`GROUND_TRUTH` dict) to those CSVs. |
 | `src/training/*.ipynb` | Training, grid search, evaluation notebooks (stay in Python). |
-| `ui/` + `main.py` | Electron UI + launcher (desktop only, not ported). |
 
 Python version 3.11.9; `requirements.txt` has the library versions.
 ## 5. Exact logic spec (port 1:1 so the model behaves the same)
@@ -107,7 +105,7 @@ MediaPipe landmark indices: nose = 0, left_shoulder = 11, right_shoulder = 12.
 Values are MediaPipe **normalized** landmarks (x, y in 0..1 of the image width/height; z relative depth).
 
 ### 5.2 Image preprocessing ⚠️
-- In Python the frame is **mirrored horizontally before pose detection** (`cv2.flip(frame, 1)`, `server.py:106, 273`).
+- In Python the frame is **mirrored horizontally before pose detection** (`cv2.flip(frame, 1)`).
   The model was trained on mirrored frames → on Android **mirror the bitmap before passing it to MediaPipe**.
   If skipped, left/right shoulder swap and predictions are wrong.
 - Rotate the frame upright first (CameraX `imageInfo.rotationDegrees`). Phone in **landscape**.
@@ -125,14 +123,13 @@ Without mirroring, Tasks drops to 82.31%. The old test-video evaluation (evaluat
   (plan step 0.3).
 - Not MoveNet (listed in the slides): it has no z coordinate, and our model needs nose/shoulder z.
 
-### 5.4 Calibration (`server.py:99–148`)
+### 5.4 Calibration
 1. User sits straight, presses Start.
 2. For **5.0 s**, collect a sample from each frame where `(visibility[11] + visibility[12]) / 2 > 0.6`.
 3. If **≥ 10 samples**: calibration = mean of each of the 9 values. Otherwise: fail, ask to retry.
-4. Store as `{ "nose_x": …, "nose_y": …, …, "right_shoulder_z": … }` (same keys as the Python profiles in
-   `data/profiles/*.json` → `"calibration"`).
+4. Store as `{ "nose_x": …, "nose_y": …, …, "right_shoulder_z": … }` (same keys as the Python calibration profiles).
 
-### 5.5 Per-frame pipeline (`server.py:266–354`)
+### 5.5 Per-frame pipeline
 ```
 features   = 9 values (5.1)
 normalized = features[i] - calibration[key_i]
@@ -156,7 +153,7 @@ confidence = predict_proba(scaled)[pred]
 resets after 2 min of good posture, `RECOVERY_LIMIT`). The mobile 10-min alert is **continuous** bad posture (D6).
 
 Dropped for the MVP (exists in Python): cumulative `STRETCH_LIMIT` + GIF stretch alert, 2-minute
-`RECOVERY_LIMIT`, session events/statistics saving, profile list, avatars.
+`RECOVERY_LIMIT`, session events/statistics saving, profile list.
 
 ## 6. Architecture
 
@@ -349,8 +346,8 @@ sealed interface PostureEvent {
 - [x] Step 5: Monitoring + alert
 - [x] Step 6: Real test
 - [x] Cloud server deployed on Cloud Run (Nuno)
-- [ ] Phone side of accounts + push: server client, login logic, push receiving (Nuno)
-- [ ] Screens + friend feature connected to the server (Zenon)
-- [ ] Step 8: Cloud mode (server live)
+- [x] Phone side of accounts + push: server client, login logic, push receiving (Nuno)
+- [x] Screens + friend feature connected to the server (Zenon)
+- [x] Step 8: Cloud mode (server live)
 - [ ] Step 9: Evaluation (on-device vs cloud)
 - [ ] Step 10 (optional): 3-tier upgrade

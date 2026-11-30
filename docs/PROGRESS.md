@@ -1,6 +1,6 @@
 # PostureGuard Mobile: Progress Report
 
-Running log of the port of the desktop posture app (Python + MediaPipe + RandomForest + Electron) to an
+Running log of the port of the desktop posture app (Python + MediaPipe + RandomForest) to an
 Android app. Written by Emilia (camera → pose → classifier part).
 
 How to keep it up to date: each finished step gets a subsection in **section 3**, every real problem (one a teammate could also run into) a row in
@@ -84,7 +84,7 @@ the *eyes* (MediaPipe: image → 9 numbers) and the *judge* (scaler + RandomFore
 - Android cannot use the legacy `mp.solutions.pose`; it uses MediaPipe Tasks `PoseLandmarker`
   (`models/pose_landmarker_full.task`). The model was trained on the legacy one.
 - `src/export/compare_pose_models.py` runs `testp6.mp4` (phone video, 85 s) through the same pipeline as
-  `server.py`, with both pose models, with and without mirroring, and scores it with the same metric code as
+  the Python app, with both pose models, with and without mirroring, and scores it with the same metric code as
   `batch_metryki_test.py`. Ground truth is taken from the existing `data/reports/testp6/wyniki_detekcji.csv`.
 - **Final results, on upright frames** (`data/reports/testp6/pose_comparison_upright.csv`), i.e. how the app
   sees the user:
@@ -189,8 +189,8 @@ the *eyes* (MediaPipe: image → 9 numbers) and the *judge* (scaler + RandomFore
 
 ### Step 3: Posture logic in plain Kotlin + unit tests (2026-11-21)
 
-**Goal:** turn the 9 numbers per frame into a decision, exactly like the per-frame loop of `server.py`
-(lines 266–354), and prove it with tests that run on a normal computer.
+**Goal:** turn the 9 numbers per frame into a decision, exactly like the per-frame loop of the Python app,
+and prove it with tests that run on a normal computer.
 
 New package `posture/` (plain Kotlin, no Android imports, except ONNX Runtime in `LocalOnnxClassifier`):
 
@@ -203,7 +203,7 @@ New package `posture/` (plain Kotlin, no Android imports, except ONNX Runtime in
 | `PostureStateMachine.kt` | Last 20 predictions, bad if ≥ 14; bad timer; sign at 3 s; `LongBadPostureAlert` once after 10 min continuous; `PostureRecovered`; person lost → timers reset, predictions kept | main loop |
 | `LocalOnnxClassifier.kt` | Runs `posture_model.onnx` on one sample, decision from probabilities | `model.predict_proba()` |
 
-Behaviour copied from `server.py`, which matters for the tests:
+Behaviour copied from the Python app, which matters for the tests:
 - pose detection on every frame, classification at most every 0.2 s, the last label is kept in between;
 - the timers are updated on every frame;
 - when no person is visible the timers reset, but the last 20 predictions are **kept**.
@@ -229,7 +229,7 @@ in milliseconds; the app passes the real time.
 **Goal:** record the user's own "sitting straight" position. The model judges the difference from it
 (features − calibration), so nothing can be classified without a calibration.
 
-Rules taken from the desktop app (`server.py` lines 99–148, `calibration.py`), basics only:
+Rules taken from the desktop app, basics only:
 
 | Rule | Value |
 |---|---|
@@ -242,7 +242,7 @@ Rules taken from the desktop app (`server.py` lines 99–148, `calibration.py`),
 | Detection hint | "excellent" if visibility > 0.7, otherwise "adjust your position" |
 | Stored keys | `nose_x` … `right_shoulder_z` (same as the Python profiles) |
 
-Left out on purpose (D5): profiles/names, avatars, choosing a profile; there is one calibration per phone.
+Left out on purpose (D5): profiles/names, choosing a profile; there is one calibration per phone.
 
 Added for the phone: a **3 s countdown** after pressing Start (frames during it are ignored). On the laptop the
 user was already in position at the keyboard; with the phone at the far end of the desk the user has to touch it
@@ -273,7 +273,7 @@ green "Good" / red "Bad posture" after 3 s → alert after 10 min of continuous 
 
 Rules from the desktop app (basics only, SKILL.md step 5): pose confidence 0.6 while monitoring; classification
 at most every 0.2 s; 14 of the last 20 bad → bad; red sign after 3 s; 10 min continuous → a simple on-screen alert,
-no sound or vibration (D6). Left out (D5): stretch GIF, statistics/sessions, avatars.
+no sound or vibration (D6). Left out (D5): stretch GIF, statistics/sessions.
 
 - `posture/PosturePipeline.kt` (plain Kotlin): the whole per-frame chain (features → − calibration → classifier
   via `InferenceThrottle` → `PostureStateMachine`); new calibration or settings → start from scratch; measures the
@@ -330,7 +330,7 @@ straight 45 s → slouch slightly 45 s → straight 30 s.
 - **Tests:** `SessionTest` (5 JVM tests): scenario length and step boundaries, ground truth values, exact CSV rows.
   The evaluation script was checked on simulated sessions (generated with the app's rules, not real data).
 - What the simulation showed (to watch in the real test):
-  - every frame without a detected person resets the 3 s timer (rule from `server.py`); with 1% random detection
+  - every frame without a detected person resets the 3 s timer (rule from the Python app); with 1% random detection
     gaps, strong slouching showed the sign only ~31% of the time instead of ~100% → check "person visible %"
     in the real results;
   - if the model calls mild slouching "bad" in only ~60% of its answers, the 14-of-20 rule (70%) rarely triggers:
@@ -364,7 +364,7 @@ Findings:
 - The model's false "bad" answers come mostly in the "sit straight" steps right after a slouching step and at the
   end of a run (up to 56% of answers in the last step of run 2): probably not returning exactly to the calibrated
   position, or fatigue; not phone-specific.
-- **Detection gaps reset the sign** (rule from `server.py`, predicted by the simulation): in run 2, during strong
+- **Detection gaps reset the sign** (rule from the Python app, predicted by the simulation): in run 2, during strong
   slouching, MediaPipe lost the person 3 times (130 frames ≈ 6 s, probably head too far down), so the sign was on
   only 60% of that step. Known limitation.
 - Compared with the desktop pipeline on the `testp6` video (89.69% smoothed accuracy, all frames), the phone reaches
