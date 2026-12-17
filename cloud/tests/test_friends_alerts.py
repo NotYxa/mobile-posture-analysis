@@ -56,6 +56,21 @@ def test_alert_notifies_favorite_only(friends_ab, pushes):
     assert len(alerts) == 1 and alerts[0]["notified_count"] == 1
 
 
+def test_alert_recipient_can_challenge_the_sender(friends_ab, pushes):
+    """The app's 'Send challenge' button on the alert banner: bob gets alice's alert and challenges
+    her with the user_uid from that push, the same POST /tasks as the Challenge button in Friends."""
+    c = friends_ab
+    pushes.clear()
+    c.post("/alerts", headers=A, json={"fired_at": "2026-11-24T15:30:00Z"})
+    sender_uid = pushes[-1]["data"]["user_uid"]
+    assert pushes[-1]["to"] == "fcm-bob" and sender_uid == "alice"
+
+    r = c.post("/tasks", headers=B, json={"to_uid": sender_uid})
+    assert r.status_code == 201
+    assert r.json()["from_uid"] == "bob" and r.json()["to_uid"] == "alice" and r.json()["status"] == "pending"
+    assert pushes[-1]["to"] == "fcm-alice" and pushes[-1]["data"] == {"type": "task", "task_id": r.json()["id"]}
+
+
 def test_unfavorite_and_unfriend(friends_ab, pushes):
     c = friends_ab
     fid = c.get("/friends", headers=A).json()[0]["id"]

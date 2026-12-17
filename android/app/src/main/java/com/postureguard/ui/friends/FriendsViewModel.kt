@@ -52,9 +52,6 @@ data class FriendsUiState(
     val outgoing: List<Friendship> get() = friendships.filter { it.isOutgoingRequest }
 }
 
-/** A friend who marked me as favorite has slouched for 10 minutes (push `posture_alert`). */
-data class FriendAlert(val friendUid: String?, val receivedAtMillis: Long)
-
 /**
  * Multi-user feature (Zenon): sign-in, friends, favorites, challenges, and reporting the 10-minute alert
  * so the cloud can notify favorite friends. Talks to Nuno's API through [CloudApi].
@@ -241,6 +238,30 @@ class FriendsViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun dismissFriendAlert() = _state.update { it.copy(friendAlert = null) }
+
+    /**
+     * "Send challenge" on the alert banner: challenges the friend who slouched, without opening Friends.
+     * Same request as the Challenge button in the list; the result comes back as the usual challenge card.
+     */
+    fun challengeFromAlert() {
+        val alert = _state.value.friendAlert ?: return
+        val friendUid = alert.friendUid ?: return
+        if (!alert.canSendChallenge) return
+        val target = alert.sending()
+        _state.update { it.copy(friendAlert = target) }
+        viewModelScope.launch {
+            val error: String? = try {
+                api().sendChallenge(friendUid)
+                null
+            } catch (e: CloudException) {
+                Log.w(TAG, "Challenge from the alert banner failed: ${e.message}")
+                e.message ?: "Couldn't send the challenge"
+            }
+            _state.update { s ->
+                s.copy(friendAlert = s.friendAlert.updateIfSame(target) { a -> if (error == null) a.sent() else a.failed(error) })
+            }
+        }
+    }
 
     // --- helpers --------------------------------------------------------------------------------------
 

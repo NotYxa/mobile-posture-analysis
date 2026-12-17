@@ -171,8 +171,9 @@ class MainActivity : ComponentActivity() {
                         }
                         // A favorite friend slouched for 10 minutes: banner over every screen, not only the notification
                         FriendAlertBanner(
+                            alert = friends.friendAlert,
                             name = friends.friendAlertName,
-                            receivedAtMillis = friends.friendAlert?.receivedAtMillis,
+                            onSendChallenge = friendsViewModel::challengeFromAlert,
                             onDismiss = friendsViewModel::dismissFriendAlert,
                             modifier = screenModifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 24.dp, end = 24.dp),
                         )
