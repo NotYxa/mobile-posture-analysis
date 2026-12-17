@@ -17,9 +17,7 @@ Team project (3 people). This file is the shared source of truth for humans and 
   between the tiers, (5) **evaluation**: latency, execution time, bandwidth, energy or accuracy, with experimental
   results and discussion.
 - Our reading of (2) for 2-tier: the phone itself is the "on-device" edge layer of the continuum, so comparing
-  **on-device vs cloud** classification satisfies it. **To confirm with the professor** (see section 9).
-- Final exam: oral defense of the code and architecture choices + paper presentation.
-
+  **on-device vs cloud** classification satisfies it.
 ## 1. The product idea
 
 - The phone stands **in landscape on the desk** (at the far end of the desk, leaning on the wall, raised on books
@@ -30,14 +28,6 @@ Team project (3 people). This file is the shared source of truth for humans and 
 - Multi-user idea (still open to change): when the 10-minute alert fires, a **favorite friend**
   is notified. The friend can tap a button to send a **task**: "hold good posture for 5 seconds". If the model
   confirms the user did it, the friend receives a confirmation.
-
-### Proven so far
-- Using the phone as a PC webcam (Windows Phone Link, "Use as a connected camera") with the **existing Python
-  model**, the phone setup works well live.
-- Recorded test `testp6` (phone, 85 s, good/bad/good/bad): accuracy (smoothed) 87.4%, sensitivity 100%,
-  specificity 82.4%. That's in the same range as the laptop tests (≈76–99%). Most errors were the normal smoothing lag
-  at transitions. Conclusion: **no retraining needed for now**; a longer test (5–10 min, mild slouching, natural
-  movement, a second person) is still recommended.
 
 ## 2. Team split
 
@@ -80,83 +70,10 @@ Data that naturally goes to the cloud anyway: accounts/login, the user's calibra
 "bad posture alert" events (needed to notify the friend), friend tasks and their results, the model file
 (versioned), later session statistics.
 
-## 4. The Python side (model, data, evaluation)
+## 4–5. Python side + exact logic spec → `logic-spec.md`
 
-| File | What it is |
-|---|---|
-| `src/core/normalizer.py` | Feature normalization (subtract calibration). |
-| `models/posture_model.pkl` | `RandomForestClassifier` (100 trees, max_depth 10, random_state 42), scikit-learn 1.3.2. Classes: 0 = good, 1 = bad. |
-| `models/scaler.pkl` | `StandardScaler`, applied after normalization, before the model. |
-| `data/posture_data.csv` | Training data (already normalized deltas; it does **not** contain raw coordinates or the calibration, so it can't be converted to different feature definitions). |
-| `src/core/evaluate_external_test.py` | Runs every `data/test_frames/*.mp4` through the same logic as the app (calibrates from the first 5 s) → `data/reports/<name>/wyniki_detekcji.csv`. |
-| `src/core/add_ground_truth.py` | Adds ground-truth labels from time segments (`GROUND_TRUTH` dict) to those CSVs. |
-| `src/training/*.ipynb` | Training, grid search, evaluation notebooks (stay in Python). |
-
-Python version 3.11.9; `requirements.txt` has the library versions.
-## 5. Exact logic spec (port 1:1 so the model behaves the same)
-
-### 5.1 Features (order matters, it's the scaler/model input order)
-```
-[nose_x, nose_y, nose_z,
- left_shoulder_x, left_shoulder_y, left_shoulder_z,
- right_shoulder_x, right_shoulder_y, right_shoulder_z]
-```
-MediaPipe landmark indices: nose = 0, left_shoulder = 11, right_shoulder = 12.
-Values are MediaPipe **normalized** landmarks (x, y in 0..1 of the image width/height; z relative depth).
-
-### 5.2 Image preprocessing ⚠️
-- In Python the frame is **mirrored horizontally before pose detection** (`cv2.flip(frame, 1)`).
-  The model was trained on mirrored frames → on Android **mirror the bitmap before passing it to MediaPipe**.
-  If skipped, left/right shoulder swap and predictions are wrong.
-- Rotate the frame upright first (CameraX `imageInfo.rotationDegrees`). Phone in **landscape**.
-- Webcam frames were 4:3 (640×480). Request a **4:3** analysis resolution on Android (x/y are fractions of
-  width/height, so the aspect ratio changes the scale of movements).
-
-Verified (Step 0.3, testp6, upright frames): Tasks PoseLandmarker + mirroring = 89.69% smoothed accuracy (legacy 89.45%). testp6 is stored upside down; OpenCV ignores the rotation, see PROGRESS.md P9.
-Without mirroring, Tasks drops to 82.31%. The old test-video evaluation (evaluate_external_test.py) 
- did not mirror, unlike training and the live app.
-### 5.3 Pose model settings
-- Python uses legacy `mp.solutions.pose` with `model_complexity=1` → on Android use **`pose_landmarker_full.task`**
-  (MediaPipe Tasks `PoseLandmarker`, `RunningMode.LIVE_STREAM`, one pose).
-- Confidence: monitoring 0.6 (detection + tracking); calibration 0.7.
-- Note: Tasks `PoseLandmarker` is a newer model than legacy `solutions.pose`. Values should be close but verify
-  (plan step 0.3).
-- Not MoveNet (listed in the slides): it has no z coordinate, and our model needs nose/shoulder z.
-
-### 5.4 Calibration
-1. User sits straight, presses Start.
-2. For **5.0 s**, collect a sample from each frame where `(visibility[11] + visibility[12]) / 2 > 0.6`.
-3. If **≥ 10 samples**: calibration = mean of each of the 9 values. Otherwise: fail, ask to retry.
-4. Store as `{ "nose_x": …, "nose_y": …, …, "right_shoulder_z": … }` (same keys as the Python calibration profiles).
-
-### 5.5 Per-frame pipeline
-```
-features   = 9 values (5.1)
-normalized = features[i] - calibration[key_i]
-scaled     = (normalized - scaler.mean_) / scaler.scale_     # inside the ONNX pipeline
-pred       = model.predict(scaled)          # 0 good, 1 bad
-confidence = predict_proba(scaled)[pred]
-```
-- Run inference at most every **0.2 s (5 Hz)**; other frames reuse the last label.
-- **Smoothing:** keep the last **20** predictions; smoothed label = bad if **≥ 14** (70%) of them are bad.
-- **Bad timer:** when smoothed label becomes bad, start `badSince`; `badSeconds = now − badSince`.
-  Smoothed label good → reset `badSince`.
-- **Bad posture sign:** `badSeconds ≥ 3.0` → show red "Bad posture" sign until posture is good again.
-  No vibration, no sound (D6).
-- **10-minute alert:** `badSeconds ≥ 600` (i.e. 10 min of *continuous* smoothed-bad posture) → fire
-  `LongBadPostureAlert` **once** for that episode (MVP: on-screen alert dialog). Smoothed label good → reset
-  `badSince` and allow the alert again next episode.
-- **No person detected:** reset the bad and good timers.
-- **Only part of the person visible** (nose or a shoulder with MediaPipe visibility < 0.5, e.g. only the face): treated
-  like "no person": not classified, timers reset, the screen says "Not fully in view". MediaPipe guesses the
-  positions of out-of-view landmarks, and judging guesses mostly gave "good". (Stricter than the desktop app.)
-- Real-world delay ≈ 2.8 s (smoothing fills up) + 3 s threshold ≈ 6 s. Same as the desktop app; **kept on purpose** (D7).
-
-⚠️ Difference from desktop: Python's 10-min `STRETCH_LIMIT` is **cumulative** (bad time adds up and only
-resets after 2 min of good posture, `RECOVERY_LIMIT`). The mobile 10-min alert is **continuous** bad posture (D6).
-
-Dropped for the MVP (exists in Python): cumulative `STRETCH_LIMIT` + GIF stretch alert, 2-minute
-`RECOVERY_LIMIT`, session events/statistics saving, profile list.
+Read `logic-spec.md` (in this skill's folder) before touching features, preprocessing, calibration, the per-frame
+pipeline, smoothing/timers or the model files: it is the 1:1 port spec and must be followed exactly.
 
 ## 6. Architecture
 
@@ -258,76 +175,9 @@ sealed interface PostureEvent {
 - Edge → cloud summary (3-tier only), proposal:
   `POST /summary {"userId", "minuteStart", "goodSeconds", "badSeconds", "alerts"}`.
 
-## 7. Emilia's step-by-step plan
+## 7. Emilia's step-by-step plan → `plan.md`
 
-**Order matters: do the risky steps (0.3 and 2) first.**
-
-### Step 0: Python prep (in this repo) · ½–1 day
-1. Export `scaler.pkl` + `posture_model.pkl` as one `Pipeline` to **`posture_model.onnx`** with `skl2onnx`
-   (a version compatible with scikit-learn 1.3.2; input `float32 [None, 9]`). Set `options={'zipmap': False}`
-   so probabilities come out as a plain array.
-2. **Equality check:** run rows of `data/posture_data.csv` through the `.pkl` and the `.onnx` (with `onnxruntime`)
-   and assert labels are equal and probabilities match (≈1e-5). Save ~20 `{input, label, proba}` cases as JSON → used by Kotlin unit tests.
-3. **Pose model check:** copy `evaluate_external_test.py`, replace `mp.solutions.pose` with the Tasks
-   `PoseLandmarker` (`pose_landmarker_full.task`, VIDEO mode), run on `testp6.mp4`, compare metrics with the
-   current ones (section 1). Close → continue. Much worse → solve before Android work (maybe retrain on Tasks landmarks).
-
-### Step 1: Android project · ½ day
-- Android Studio → Kotlin + Jetpack Compose, **minSdk 24** (26 also fine).
-- Dependencies: `com.google.mediapipe:tasks-vision`, `androidx.camera:camera-core`, `camera-camera2`,
-  `camera-lifecycle`, `camera-view`, `com.microsoft.onnxruntime:onnxruntime-android`, `androidx.datastore`.
-  Use current stable versions.
-- **Shortcut:** start from Google's official sample `google-ai-edge/mediapipe-samples` →
-  `examples/pose_landmarker/android` (CameraX + PoseLandmarker already working).
-- `assets/`: `pose_landmarker_full.task`, `posture_model.onnx`.
-- Add an `AGENTS.md` to the Android project (structure, MVVM, coding rules), as in the course's agentic-coding slides.
-
-### Step 2: Camera + pose · 1–2 days
-- Front camera, `ImageAnalysis` with `STRATEGY_KEEP_ONLY_LATEST`, 4:3.
-- Rotate upright → **mirror** → `PoseLandmarker.detectAsync(...)` (confidence 0.6).
-- Activity locked to landscape (`android:screenOrientation="sensorLandscape"`), `FLAG_KEEP_SCREEN_ON`,
-  camera permission flow.
-- **Checkpoint:** log nose/shoulder x,y,z; compare roughly with Python values for the same pose
-  (left shoulder must be on the same side as in Python).
-
-### Step 3: Logic in plain Kotlin + unit tests · 1–2 days
-- `FeatureExtractor`, `Normalizer`, `LocalOnnxClassifier` → tests with the JSON cases from step 0.2.
-- `PostureStateMachine` (section 5.5) with an injectable clock → tests such as: bad 2.9 s → no sign; bad 3.1 s →
-  sign; 13/20 bad → still good; 14/20 bad → bad; person lost → timers reset; bad 599 s → no alert; bad 600 s →
-  exactly one `LongBadPostureAlert`; stays bad 20 min → still only one; good then bad again 10 min → second alert.
-
-### Step 4: Calibration · 1 day
-- Screen: preview + "Sit straight, then press Start" + 5 s progress bar; rules from 5.4; save to DataStore.
-- App start: calibration exists → monitoring; "Recalibrate" button. **Recalibrate whenever the phone is moved.**
-
-### Step 5: Monitoring + alert · 1 day
-- **Minimal testing UI only** (polished UI is Zenon's): preview, status text (green "Good" / red "Bad posture"
-  sign after 3 s), bad-seconds counter, Recalibrate button.
-- `AlertManager`: on `LongBadPostureAlert` show a simple alert dialog. No vibration/sound (D6).
-- Tip for testing: make the 10-min limit a constant that can be lowered (e.g. 30 s) in a debug build.
-
-### Step 6: Real test · 1 day
-- Phone at the real position. Repeat the `testp6` scenario (good/bad/good/bad, include mild slouching) and compare.
-- 1-hour battery/heat check while charging.
-
-### Step 8: Cloud mode (2-tier) · 1 day · server live at `https://posture-api-966260446085.europe-west8.run.app`
-- Settings switch **On this phone / Cloud** + server address → `MonitorViewModel` sets
-  `PosturePipeline.deferClassification`.
-- Cloud: `CloudBatcher` sends 5 samples at once (or after 1 s) to `/predict/batch` through `HttpPredictTransport`,
-  one request at a time, at most 25 waiting samples. The pipeline never waits for the network: answers are applied
-  on the next frame, so smoothing and timers are unchanged, only delayed by the real cloud latency.
-- Latency: one row per on-device model run / cloud request → `latency.csv` in recorded sessions, live mean/p95 in the
-  Developer panel (round trip, `server_ms`, network = round trip − server_ms, waiting time in the batch, bytes, errors).
-- No internet: the monitor shows "Can't reach the cloud"; no automatic fallback (measured in Step 9).
-
-### Step 9: Evaluation · 1 day
-- Same test scenario in each mode; measure latency (mean, p95), behaviour without internet, data sent per minute,
-  battery over e.g. 30 min. Table: mode × metric. Discuss with the edge/cloud formulas from the intro slides.
-
-### Step 10 (optional): 3-tier upgrade
-- Section 6.3. On the phone only: add `EDGE` to the switch (same cloud client, PC's URL) + cleartext config.
-
-**Estimate:** ~1.5–2 weeks to working on-device MVP, + ~2 days for cloud mode and evaluation.
+Steps 0–10 with details live in `plan.md` (in this skill's folder). Progress: see section 10.
 
 ## 9. Open questions
 - 3-tier upgrade: who owns the edge part (running the server on the PC + summaries to the cloud)?

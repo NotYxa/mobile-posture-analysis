@@ -11,6 +11,14 @@ A cloud backend adds accounts, friends and push notifications.
   verified by the same model in the cloud.
 - **Classification on-device or in the cloud** (switch in Settings), to compare speed, battery and offline behaviour.
 
+## Results
+
+The app catches slouching correctly about **90% of the time**, and it does equally well whether the model runs on the
+phone or in the cloud, because both use the same model. Running it on the phone is much faster (**1 ms** vs **~90 ms**
+per check, so the warning comes about **1 s sooner**), works without internet, and sends no data. The cloud saves no
+battery either (**~23–24 % per hour** in both modes), so on-device is the default.
+Details: [`docs/EVALUATION.md`](docs/EVALUATION.md).
+
 ## Repository
 
 | Folder | What |
@@ -36,5 +44,5 @@ Plan, decisions and team split: [`.claude/skills/posture-mobile/SKILL.md`](.clau
 
 ## Team
 
-Emilia Urbanek: model, on-device pipeline, evaluation · Zenon Nakamura: UI/UX and friend feature ·
+Emilia Urbanek: model, on-device pipeline, evaluation · Zenon Nakamura: UI/UX and friend feature, notifications ·
 Nuno Silva: cloud, accounts and notifications.
