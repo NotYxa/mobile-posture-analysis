@@ -14,6 +14,7 @@ Saved as CSV (default data/phone_sessions/comparison_sessions.csv and comparison
 tables, ready for the report.
 """
 import argparse
+import math
 import os
 import sys
 
@@ -66,9 +67,10 @@ def load_summary(folder):
 
 def as_number(value):
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return None if math.isnan(number) else number  # "nan" (e.g. no unplugged part) must not poison the mean
 
 
 def table(df):

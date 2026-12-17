@@ -18,8 +18,8 @@ Rules for coding agents in the Android project: [`android/AGENTS.md`](../android
 | 4 | Calibration | ✅ done | 2026-11-22 |
 | 5 | Monitoring screen + alerts | ✅ done | 2026-11-22 |
 | 6 | Real test (accuracy, battery, heat) | ✅ done | 2026-11-22 |
-| 8 | Cloud mode (2-tier) | ✅ code done, phone check pending | 2026-11-30 |
-| 9 | Evaluation: on-device vs cloud | | |
+| 8 | Cloud mode (2-tier) | ✅ done (checked on the phone in Step 9) | 2026-11-30 |
+| 9 | Evaluation: on-device vs cloud | ✅ done | 2026-12-16 |
 | 10 | Optional: 3-tier upgrade (PC as edge) | | |
 
 ---
@@ -337,8 +337,13 @@ straight 45 s → slouch slightly 45 s → straight 30 s.
     smoothing trades sensitivity to borderline posture for fewer false alarms.
 
 
+> **Superseded by Step 9.** The November runs below were recorded before problem P6 was fixed and before cloud mode
+> existed. They were re-done on 2026-12-16 with the current app (Step 9), and their raw data was deleted on
+> 2026-12-17. The numbers are kept here as the history of Step 6: they agree with the December results.
+> For the evaluation chapter use Step 9 and [`EVALUATION.md`](EVALUATION.md).
+
 **Results: 3 guided runs** (Samsung SM-A566B, Android 17, phone in its real position, charging;
-`data/phone_sessions/20261122_195834_guided`, `_200404_guided`, `_200930_guided`, local only). Pooled over all
+2026-11-22, raw data deleted). Pooled over all
 3 runs (19,505 frames, person visible; "settled" = without the first 6 s of each step):
 
 | Level | All frames: accuracy | Settled: accuracy | Settled: sensitivity (bad detected) | Settled: specificity (good recognised) |
@@ -373,7 +378,7 @@ Findings:
 - Heat (charging): 31.4 → 34.9 °C over the 3 runs (~16 min), Android thermal status max 2 ("moderate").
   Battery drain could not be measured because the phone was charging → measured in a separate unplugged run (below).
 
-**Results: battery / heat, unplugged** (`data/phone_sessions/20261122_203325_free`, "Record session", normal
+**Results: battery / heat, unplugged** (2026-11-22, raw data deleted; "Record session", normal
 monitoring while working, 43.5 min, 55,877 frames, person visible 99.7%; screen brightness about 14%,
 Eye Comfort Shield on):
 
@@ -422,6 +427,95 @@ compiler: all pass. The Android parts (ViewModel, screens, HTTP request) are che
 panel shows "Cloud · round trip … ms (p95 …) · network … ms · 0 errors"; posture still reacts, about 1 s later than
 on-device. Airplane mode → "Can't reach the cloud"; back online → it recovers by itself.
 
+### Step 9: Evaluation, on-device vs cloud (2026-12-16)
+
+**Goal:** the course's "compare local/edge processing with cloud processing" and evaluation requirements:
+accuracy, latency, bandwidth, energy and offline behaviour, per classifier mode.
+
+**Sessions** (Samsung SM-A566B, Android 17, phone at its real position, Wi-Fi, server
+`https://posture-api-966260446085.europe-west8.run.app`, `data/phone_sessions/`, local only):
+
+| Session | Type | Mode | Length | Power |
+|---|---|---|---|---|
+| `20261216_200028_guided` | guided | on-device | 5 min | charging |
+| `20261216_200611_guided` | guided | on-device | 5 min | charging |
+| `20261216_201215_guided` | guided | cloud | 5 min | charging |
+| `20261216_201802_guided` | guided (recalibrated) | cloud | 5 min | charging |
+| `20261216_202421_free` | free | cloud | 30 min | charging |
+| `20261216_205436_free` | free | on-device | 30 min | charging |
+| `20261216_213427_free` | free | cloud | 30 min | unplugged |
+| `20261216_221445_free` | free | on-device | 34 min | unplugged |
+
+A 6-minute on-device run (`20261216_220439_free`) was stopped by accident. It was too short for a battery figure,
+so it was deleted and is not part of any result.
+
+Every session was evaluated with `evaluate_phone_session.py`, and all 8 were compared with `compare_sessions.py`
+(→ `comparison_sessions.csv`, `comparison_modes.csv`).
+
+**Accuracy (guided, red sign, settled):**
+
+| Run | Mode | Sign accuracy | Sensitivity | Specificity | False alarms |
+|---|---|---|---|---|---|
+| `200028` | on-device | 89.98% | 90.33% | 89.72% | 2 |
+| `200611` | on-device | 91.76% | 96.50% | 87.66% | 4 |
+| `201215` | cloud | 79.67% | 97.42% | 66.33% | 6 |
+| `201802` | cloud (recalibrated) | **95.38%** | 93.32% | **96.85%** | 1 |
+| Mean | on-device / cloud | 90.87% / 87.53% | 93.41% / 95.37% | 88.69% / 81.59% | 3.0 / 3.5 |
+
+Mild / strong slouching, sign correct (settled): 90.7–100% / 89.6–94.2% in every run.
+
+**Both modes run the same model, so the accuracy differences come from the run, not the mode.** Checked offline with
+`posture_model.pkl` + `scaler.pkl`: the app's on-device answers equal the PC model on the same frames in 99.99–100%
+of 19,685 answers. Rerunning the model on every frame of the cloud runs gives the same accuracy the app recorded
+(63.7% vs 64.0%, 87.7% vs 88.0%). Runs 1–3 shared one calibration, and the model's specificity fell from run to run
+(67% → 60% → 41% of single answers correct while sitting straight). After recalibrating, run 4 reached 88%. So the
+"straight" position drifted from the calibrated one within ~18 minutes, and the lesson is to **recalibrate after a
+break**.
+
+**Latency and data:**
+
+| | On-device | Cloud |
+|---|---|---|
+| Time per answer, mean (median / p95) | **0.9 ms** (0.6–0.7 / 1.8–2.5) | **92.7 ms** (68.7 / 161.6), mean of 4 sessions |
+| Model time on the server | – | 0.31 ms → **99.6% of the round trip is network** |
+| Answers per minute | ~260 × 1 sample | ~50 requests × 5 samples |
+| Extra delay of the oldest sample in a batch | 0 | **~1.0 s** (0.92 s batch wait + round trip) |
+| Slouching → red sign, steps where the sign started from off | **7.4 s** (5.7–8.5) | **8.6 s** (8.1–8.9) |
+| Requests > 1 s | – | 19 of 3,418 successful (max 4.2 s) |
+| Cold start | – | not seen (first request 52–85 ms) |
+| Failed requests | 0 | 21 of 3,439 (0.6%): 17 during one ~22 s outage, plus 2 timeouts and 1 dropped connection |
+| Data | 0 | ~46 kB/min up + ~13 kB/min down ≈ **3.6 MB/hour** |
+
+The script's "Mean delay to the red sign" (6.15 s for both modes) also counts steps where the sign was already on
+(0.0 s), which is why the table above counts only the steps where it started from off.
+
+**Battery / heat, unplugged** (whole phone: screen at low brightness + camera + pose + classifier):
+
+| Session | Mode | Drain | Mean current | Pose FPS | Max temperature / thermal status |
+|---|---|---|---|---|---|
+| `221445` (34 min) | on-device | **22.7 %/h** | 1078 mA | 21.8 | 35.0 °C / 3 |
+| `213427` (30 min) | cloud | **24.1 %/h** | 1127 mA | 20.3 | 34.9 °C / 4 |
+
+Findings:
+- **Accuracy is the same in both modes** (same model). The run-to-run differences come from posture and calibration.
+- **The cloud is ~100× slower per answer and almost all of it is network.** Batching makes the user-visible cost
+  ~1 s, which the ~7 s smoothing delay (D7) mostly hides.
+- **The cloud saves no energy:** pose detection (~92% of the work) stays on the phone. Cloud mode drew ~5% more
+  current (the radio), which is close to the whole-percent battery resolution (±2 %/h over 30 min).
+- **Offline, cloud mode stops judging posture** ("Can't reach the cloud") and recovers by itself. On-device is unaffected.
+- The November result (22.1 %/h, 43.5 min, Step 6) agrees with the December on-device drain (22.7 %/h).
+- **Conclusion: on-device stays the default (D3).** The cloud is used where shared state is needed (accounts,
+  friend alerts, the friend's 5 s task check).
+
+Limitations: 2 guided runs per mode, one person, one phone, one evening. The cloud runs came later, with a warmer
+phone (FPS 18.6–19.5 vs 20.9–21.6) and an older calibration. The guided runs were charging, so battery comes only
+from the free unplugged runs. The ground truth is the script, not what the person actually did.
+
+Fixed along the way: `compare_sessions.py` treated `nan` as a number, so a single session without an unplugged part
+made the per-mode battery mean `NaN`. It now skips those sessions.
+
+Summary of all evaluation results: [`EVALUATION.md`](EVALUATION.md).
+
 ---
 
 ## 4. Problems and how they were solved
@@ -451,7 +545,16 @@ on-device. Airplane mode → "Can't reach the cloud"; back online → it recover
 | Live monitoring: pose frames per second | **~24 FPS** | Samsung, posture good | 5 |
 | Live monitoring: model runs per second | **~4.3/s** (limit "at most every 0.2 s"; frames arrive every ~42 ms, so a run happens ~0.23 s apart on average) | Samsung | 5 |
 | Live monitoring: time per model run (in the pipeline) | **~0.7 ms** | Samsung | 5 |
-| Cloud `/predict` latency | *to measure* | | 8–9 |
+| Cloud `/predict/batch` round trip (5 samples) | **92.7 ms** mean, 68.7 ms median, 161.6 ms p95 (mean of 4 sessions) | Samsung, Wi-Fi → Cloud Run europe-west8 | 9 |
+| Cloud: model time on the server / network share | 0.31 ms / **99.6%** | Cloud Run | 9 |
+| Cloud: extra delay of the oldest sample in a batch | **~1.0 s** (0.92 s batch wait + round trip) | Samsung | 9 |
+| Slouching → red sign: on-device vs cloud | **7.4 s vs 8.6 s** (steps where the sign started from off) | Samsung, guided | 9 |
+| Cloud data | ~46 kB/min up + ~13 kB/min down ≈ 3.6 MB/hour | Samsung | 9 |
+| Cloud failed requests | 0.6% (21 of 3,439; 17 in one ~22 s outage) | Samsung | 9 |
+| On-device model time in the pipeline (Step 9 runs) | **0.9 ms** mean, p95 1.8–2.5 ms | Samsung | 9 |
+| Guided test, red sign accuracy (settled): on-device / cloud | **90.87% / 87.53%** (2 runs each; same model, difference from calibration drift) | Samsung | 9 |
+| Best guided run (cloud, right after recalibrating) | 95.38% (sens. 93.32%, spec. 96.85%), 1 false alarm | Samsung | 9 |
+| Battery drain unplugged: on-device / cloud | **22.7 / 24.1 %/h** (mean current 1078 / 1127 mA) | Samsung, ~30 min each | 9 |
 | Guided test, red sign accuracy (settled, 3 runs) | **93.84%** (sensitivity 88.05%, specificity 98.05%) | Samsung | 6 |
 | Guided test, mild / strong slouching: sign correct (settled) | **86.53% / 91.39%** | Samsung | 6 |
 | Delay until the red sign appears | **7.1 s** mean (4.3–8.4 s) | Samsung | 6 |
@@ -465,7 +568,8 @@ on-device. Airplane mode → "Can't reach the cloud"; back online → it recover
 At 5 classifications per second the classifier uses 5 × 0.11 ms = 0.55 ms per second of time (≈0.06%).
 Per frame on the phone: 5.6 ms (rotate + mirror) + 67 ms (pose) + 0.11 ms (classifier) ≈ 72.7 ms, so pose
 detection is ≈ 92% of the work (67 / 72.7). Moving only the classification to the cloud would save almost
-nothing and add network time (to measure in Step 8).
+nothing and add network time. Measured in Step 9: ~93 ms per request (99.6% of it network), ~1 s extra delay with
+batching, and no battery saving (22.7 vs 24.1 %/h).
 
 ---
 
@@ -508,6 +612,8 @@ nothing and add network time (to measure in Step 8).
 | `android/app/src/test/java/com/postureguard/remote/*`, `posture/PosturePipelineCloudTest.kt`, `session/SessionLatencyTest.kt` | 8 | JVM unit tests (20) |
 | `src/evaluation/evaluate_phone_session.py` (latency part) | 9 | Summarizes `latency.csv` per mode + `latency.png` |
 | `src/evaluation/compare_sessions.py` | 9 | On-device vs cloud table from several evaluated sessions |
+| `data/phone_sessions/comparison_sessions.csv`, `comparison_modes.csv` (local only) | 9 | On-device vs cloud tables (8 sessions) |
+| `docs/EVALUATION.md` | 9 | Summary of all evaluation results |
 | `docs/PROGRESS.md` | – | This report                                                                   |
 
 ### How to reproduce
@@ -524,14 +630,12 @@ Android: open `android/` in Android Studio → Sync → Run on the phone → pos
 
 ---
 
-## 7. Next: Step 9 (evaluation: on-device vs cloud)
-- Guided test (Developer tools → Record) in each mode: accuracy / sign delay from `frames.csv`, latency from
-  `latency.csv` (mean, p95, network share), data sent per minute (bytes columns).
-- Without internet: what the app does in cloud mode (airplane mode during a recording).
-- Battery: ~30 min unplugged per mode, same brightness.
-- Scripts are ready: `evaluate_phone_session.py <session>` now also summarizes `latency.csv` (mean / median / p95,
-  network time, first request = cold start, errors, requests and kB per minute) and draws `latency.png`;
-  `compare_sessions.py <session> <session> ...` builds the mode × metric table (per session and mean per mode).
-- Note the network (Wi-Fi or mobile data) for every cloud run.
+## 7. Next: Step 10 (optional 3-tier upgrade)
+- Step 9 is done (section 3). To redo it: `python src/evaluation/evaluate_phone_session.py <session>` for each
+  session, then `python src/evaluation/compare_sessions.py data/phone_sessions/202612*`.
+- Optional: run the same `/predict` server on the PC as edge (section 6.3 of SKILL.md) and add an edge column to the
+  Step 9 tables.
+- Possible extra measurements: more guided runs per mode (with a recalibration before each), a run on mobile data
+  instead of Wi-Fi, and a screen-only baseline to separate the app's drain from the screen's.
 
 Team split for the rest of the project (who connects the app to the cloud): SKILL.md, section 2.
